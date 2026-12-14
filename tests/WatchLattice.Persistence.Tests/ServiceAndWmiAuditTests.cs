@@ -94,6 +94,93 @@ public sealed class ServiceAndWmiAuditTests : IDisposable
     }
 
     [Fact]
+    public async Task ServiceRollback_IsNeverRoutine()
+    {
+        var alert = await ChangeAsync(ServiceVerifier.SourceId,
+            Service($@"""{Platform}\4.18.2-0\MsMpEng.exe"""), Service($@"""{Platform}\4.18.1-0\MsMpEng.exe"""));
+        Assert.Equal(AlertSeverity.Warning, alert.Severity);
+        Assert.DoesNotContain("updated in place", alert.Title, StringComparison.Ordinal);
+    }
+
+    private const string DefenderTask = @"\Microsoft\Windows\Windows Defender\Windows Defender Verification";
+    private const string TaskSource = "ScheduledTasks/S-1-5-18";
+
+    private static PersistenceEntry DefenderEntry(string version, string arguments = "-IdleTask -TaskName WdVerification") =>
+        new(DefenderTask, TaskScenarios.ExecProjection($@"{Platform}\{version}\MpCmdRun.exe", arguments));
+
+    [Fact]
+    public async Task TaskVersionUpdate_IsInfo_AndCorrelatesWithTheServices()
+    {
+        var alert = await ChangeAsync(TaskSource, DefenderEntry("4.18.26100.4-0"), DefenderEntry("4.18.26110.10-0"));
+        Assert.Equal(AlertSeverity.Info, alert.Severity);
+        Assert.Contains("updated in place", alert.Title, StringComparison.Ordinal);
+
+        Directory.Delete(_directory, recursive: true);
+        Directory.CreateDirectory(_directory);
+        var service = await ChangeAsync(ServiceVerifier.SourceId,
+            Service($@"""{Platform}\4.18.26100.4-0\MsMpEng.exe"""), Service($@"""{Platform}\4.18.26110.10-0\MsMpEng.exe"""));
+
+        Assert.NotNull(alert.Correlation);
+        Assert.Equal(alert.Correlation, service.Correlation);
+        Assert.Contains("4.18.26110.10-0", alert.Correlation, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TaskVersionUpdate_StaysAWarning_WithoutVerification()
+    {
+        var alert = await ChangeAsync(TaskSource, DefenderEntry("4.18.26100.4-0"), DefenderEntry("4.18.26110.10-0"), verified: false);
+        Assert.Equal(AlertSeverity.Warning, alert.Severity);
+    }
+
+    [Fact]
+    public async Task TaskRollback_IsAWarningWithItsOwnTitle()
+    {
+        var alert = await ChangeAsync(TaskSource, DefenderEntry("4.18.26110.10-0"), DefenderEntry("4.18.26100.4-0"));
+        Assert.Equal(AlertSeverity.Warning, alert.Severity);
+        Assert.Contains("older version", alert.Title, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TaskMoveWithChangedArguments_IsNotAnUpdateAndHasNoCorrelation()
+    {
+        var alert = await ChangeAsync(TaskSource, DefenderEntry("4.18.26100.4-0"), DefenderEntry("4.18.26110.10-0", "-RemoveDefinitions -All"));
+        Assert.Equal(AlertSeverity.Warning, alert.Severity);
+        Assert.Null(alert.Correlation);
+    }
+
+    [Fact]
+    public async Task TaskMovedIntoAWritableFolder_StaysAWarning()
+    {
+        var alert = await ChangeAsync(TaskSource,
+            new PersistenceEntry(DefenderTask, TaskScenarios.ExecProjection(@"C:\Users\Public\1.0.0\MpCmdRun.exe", "x")),
+            new PersistenceEntry(DefenderTask, TaskScenarios.ExecProjection(@"C:\Users\Public\1.0.1\MpCmdRun.exe", "x")));
+        Assert.Equal(AlertSeverity.Warning, alert.Severity);
+    }
+
+    private static string SoftLanding(string clsid = "{F576B2F9-7850-4226-ADB0-E5993FED4F02}", string runLevel = "Limited") =>
+        TaskScenarios.ComHandlerProjection(clsid, "2026-12-14T09:00:00", "Owner", runLevel);
+
+    [Fact]
+    public async Task SoftLandingTaskWithTheTrustedShape_IsInfo_WhenVerified()
+    {
+        var path = $@"\SoftLanding\{TaskScenarios.User}\SoftLandingCreativeManagementTask";
+        var alert = await ChangeAsync(TaskSource, null, new PersistenceEntry(path, SoftLanding()));
+        Assert.Equal(AlertSeverity.Info, alert.Severity);
+        Assert.Contains("Windows feature task", alert.Title, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{11111111-2222-3333-4444-555555555555}", "Limited", true)]
+    [InlineData("{F576B2F9-7850-4226-ADB0-E5993FED4F02}", "Highest", true)]
+    [InlineData("{F576B2F9-7850-4226-ADB0-E5993FED4F02}", "Limited", false)]
+    public async Task SoftLandingTasksOfAnotherShape_OrUnverified_StayWarnings(string clsid, string runLevel, bool verified)
+    {
+        var path = $@"\SoftLanding\{TaskScenarios.User}\Task";
+        var alert = await ChangeAsync(TaskSource, null, new PersistenceEntry(path, SoftLanding(clsid, runLevel)), verified);
+        Assert.Equal(AlertSeverity.Warning, alert.Severity);
+    }
+
+    [Fact]
     public void WmiInventory_ParsesLikeTasks()
     {
         var entries = WindowsPersistenceProvider.ParseWmiSubscriptions(
@@ -120,10 +207,12 @@ public sealed class ServiceAndWmiAuditTests : IDisposable
         public bool Stage(string resource, PersistenceObservation observation) => Verifies;
     }
 
-    private sealed class Alerts : IAlertPublisher
+    private sealed class Alerts : ICorrelatedAlertPublisher
     {
         public List<ProtectionAlert> Items { get; } = new();
         public void Publish(string module, string code, AlertSeverity severity, string title, string message, string? resource = null) =>
             Items.Add(new(Guid.NewGuid(), DateTimeOffset.UtcNow, module, code, severity, title, message, resource));
+        public void Publish(string module, string code, AlertSeverity severity, string title, string message, string? resource, string? correlation) =>
+            Items.Add(new(Guid.NewGuid(), DateTimeOffset.UtcNow, module, code, severity, title, message, resource, Correlation: correlation));
     }
 }

@@ -18,8 +18,12 @@ public sealed class ServiceVerifier : IEntryVerifier
     private readonly SystemPaths _paths;
     private readonly IReadOnlyList<string> _familiarPublishers;
 
-    public ServiceVerifier(IServiceSource services, IFileInspector files, SystemPaths paths, IEnumerable<string>? familiarPublishers = null)
+    private readonly IPathSecurityInspector? _pathSecurity;
+
+    public ServiceVerifier(IServiceSource services, IFileInspector files, SystemPaths paths, IEnumerable<string>? familiarPublishers = null,
+        IPathSecurityInspector? pathSecurity = null)
     {
+        _pathSecurity = pathSecurity;
         _services = services;
         _files = files;
         _paths = paths;
@@ -120,6 +124,7 @@ public sealed class ServiceVerifier : IEntryVerifier
         checks.Add(LocationCheck(resolved, what));
 
         FileEvidence? file = null;
+        PathSecurityEvidence? security = null;
         switch (resolved.Kind)
         {
             case PathResolution.Invalid:
@@ -134,6 +139,13 @@ public sealed class ServiceVerifier : IEntryVerifier
             default:
                 file = await _files.InspectAsync(resolved.Path!, cancellationToken).ConfigureAwait(false);
                 checks.Add(FileChecks.TargetCheck(Prefix, $"{what} {Label}", resolved, file));
+                if (_pathSecurity is not null && file.Exists)
+                {
+                    security = FileChecks.InspectSecurity(_pathSecurity, resolved.Path!);
+                    // Every service account (LocalService, NetworkService, virtual accounts) holds rights a standard user
+                    // does not, such as impersonation, so another account that can replace a service's file gains them.
+                    checks.Add(FileChecks.FolderSecurityCheck(Prefix, Label, security, runsPrivileged: true));
+                }
                 if (file.Exists && file.Error is null)
                 {
                     var signature = file.Signature ?? new SignatureEvidence(SignatureState.Unknown, SignatureKind.None, Problem: "not checked");
@@ -151,7 +163,7 @@ public sealed class ServiceVerifier : IEntryVerifier
                 $"{program} runs whatever its arguments tell it to, so its signature says nothing about what this service does. " +
                 $"Arguments: {(target.Arguments.Length == 0 ? "(none)" : Show(target.Arguments))}"));
         }
-        return new(0, "Service", summary, RegisteredServer: target.Raw, ResolvedPath: resolved.Path, File: file, Notes: notes);
+        return new(0, "Service", summary, RegisteredServer: target.Raw, ResolvedPath: resolved.Path, File: file, Notes: notes, Security: security);
     }
 
     private VerificationCheck LocationCheck(ResolvedPath resolved, string what)
@@ -179,6 +191,11 @@ public sealed class ServiceVerifier : IEntryVerifier
                 "A service that now starts automatically. It is new, or it was set to start automatically; there is no earlier auto-start definition to compare with.");
         if (changes.Count == 0)
             return new(id, title, CheckStatus.Pass, "No field differs between the logged definitions.");
+        if (ServiceAnalysis.IsVersionRollback(before, after, _paths) && ServiceAnalysis.VersionedMoveOf(before, after, _paths) is { } rollback)
+            return new(id, title, CheckStatus.Fail,
+                $"The alert moved the service back to an older version folder ({rollback.Root}\\{rollback.From} → {rollback.To}). " +
+                "Updates install newer versions; rolling a program back can bring back weaknesses its updates fixed, and is used to weaken security software: " +
+                Describe(changes) + ".");
         if (ServiceAnalysis.IsRoutineUpdate(before, after, _paths))
             return new(id, title, CheckStatus.Pass,
                 "Only the folder of the same program or DLL changed, inside protected folders, as updaters do when they install a new version: " + Describe(changes) + ".");

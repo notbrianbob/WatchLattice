@@ -597,4 +597,25 @@ public class CommonFuzzTests
         Assert.Equal(seen.Distinct(), seen);
         Assert.True(seen.Count >= headings.Count - 1, "A section is missing.");
     }
+
+    private static readonly string[] ArchiveWords =
+    {
+        "{", "}", "\"id\":", "\"00000000-0000-0000-0000-000000000000\"", "\"module\":", "\"code\":", "\"title\":", "\"message\":",
+        "\"severity\":", "\"Critical\"", "99", "\"correlation\":", "null", ",", "\"\\ud800\"", "\"\\u00\"", "\"x\"",
+    };
+
+    [Fact]
+    public void AlertArchiveLine_AnyText_IsReadOrSkipped_AndWhatIsReadWritesBackTheSame()
+    {
+        var sample = AlertArchive.Line(new ProtectionAlert(Guid.NewGuid(), DateTimeOffset.UnixEpoch, "Persistence", "ENTRY_CHANGED",
+            AlertSeverity.Warning, "Autostart entry changed", "message", "resource", Correlation: "update:x|1|2"));
+        Fuzzer.RunText(3000, r => r.Chance(0.3) ? r.Text(ArchiveWords, 10, 60) : r.Mutate(sample, ArchiveWords), text =>
+        {
+            var alert = AlertArchive.Parse(text);
+            if (alert is null) return;
+            Assert.NotEqual(Guid.Empty, alert.Id);
+            Assert.True(Enum.IsDefined(alert.Severity));
+            Assert.Equal(alert, AlertArchive.Parse(AlertArchive.Line(alert)));
+        });
+    }
 }

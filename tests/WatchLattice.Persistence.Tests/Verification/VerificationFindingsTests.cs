@@ -153,4 +153,38 @@ public sealed class VerificationFindingsTests : IDisposable
         Assert.Contains("NOT VERIFIED YET", unverified);
         Assert.DoesNotContain("CURRENT STATE", unverified);
     }
+
+    [Fact]
+    public async Task ExportEvidence_HasTheFullLoggedDefinitions_AndTheRunsChecks_ForTheEntryAndItsOutcomeAlert()
+    {
+        var alert = EntryAlert();
+        await WriteHubRecordAsync(alert);
+        var evidence = VerificationExportEvidence.From(new VerificationFindings(HubPath, ManualPath));
+
+        foreach (var values in new[] { alert, OutcomeAlert(alert.Id) }.Select(row => evidence.For(row)!))
+        {
+            Assert.Equal(TriggerTimeChanged().Before, values["Before"]);
+            Assert.Equal(TriggerTimeChanged().After, values["After"]);
+            Assert.Equal(VerificationFindings.OutcomeText(VerificationOutcome.ChecksPassed), values["VerificationOutcome"]);
+            Assert.Contains("[Pass] logged-change", values["Checks"], StringComparison.Ordinal);
+            Assert.Contains("Triggers[0].StartBoundary", values["LoggedChanges"], StringComparison.Ordinal);
+            Assert.Contains("sha256=AB12", values["Targets"], StringComparison.Ordinal);
+            Assert.Contains("<Task", values["CurrentDefinition"], StringComparison.Ordinal);
+        }
+        Assert.Null(evidence.For(EntryAlert()));
+    }
+
+    [Fact]
+    public void ExportEvidence_ForAnUnverifiedRecord_SaysSo_InsteadOfPassing()
+    {
+        var alert = EntryAlert();
+        var store = new VerificationStore(HubPath);
+        store.Add(new VerificationRecord(alert.Id, alert.Code, alert.At, alert.Resource!, TriggerTimeChanged(), Array.Empty<VerificationRun>()));
+        store.Save();
+
+        var values = VerificationExportEvidence.From(new VerificationFindings(HubPath, ManualPath)).For(alert)!;
+
+        Assert.Equal("Not verified", values["VerificationOutcome"]);
+        Assert.Equal(TriggerTimeChanged().Before, values["Before"]);
+    }
 }

@@ -24,9 +24,9 @@ public sealed class VerificationStoreFile
 /// </summary>
 public sealed class VerificationStore
 {
-    public const int MaxRecords = 100;
+    public const int MaxRecords = 400;
     public const int MaxRunsPerRecord = 5;
-    public const int MaxEvidenceChars = 32768;
+    public const int MaxEvidenceChars = 65536;
     public const string FileSuffix = ".verifications.json";
 
     private readonly object _gate = new();

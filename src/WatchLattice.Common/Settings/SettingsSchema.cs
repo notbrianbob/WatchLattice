@@ -59,6 +59,7 @@ public static class SettingsSchema
         ("Alerts", "Alerts", typeof(AlertDeliveryOptions)),
         (EventLogAlertOptions.SectionName, "Alerts: Event Log", typeof(EventLogAlertOptions)),
         (DailySummaryOptions.SectionName, "Alerts: Daily summary", typeof(DailySummaryOptions)),
+        (AlertArchiveOptions.SectionName, "Alerts: Archive", typeof(AlertArchiveOptions)),
     };
 
     public static IReadOnlyList<SettingsSection> Build(ModuleCatalog catalog)

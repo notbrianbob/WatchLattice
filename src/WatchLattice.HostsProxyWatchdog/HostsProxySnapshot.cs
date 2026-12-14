@@ -20,6 +20,12 @@ public sealed record HostsFileSnapshot
 
     public IReadOnlyDictionary<string, IReadOnlyList<string>>? Entries { get; init; }
 
+    /// <summary>Tailscale's MagicDNS block in the file, when there is one.</summary>
+    public TailscaleSection? Tailscale { get; init; }
+
+    /// <summary>Whether Tailscale's install was verified; only read when the file has a Tailscale block.</summary>
+    public TailscaleInstall? TailscaleInstall { get; init; }
+
     public string? Error { get; init; }
 
     public static HostsFileSnapshot Unavailable(string path, string error) => new() { Path = path, Error = error };

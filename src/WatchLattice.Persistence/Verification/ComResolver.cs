@@ -2,21 +2,27 @@ namespace WatchLattice.Persistence.Verification;
 
 /// <summary>Where a COM handler's CLSID leads, and how much that can be trusted.</summary>
 /// <param name="Server">The registered server: an InprocServer32 DLL path, or the program from a LocalServer32 command line.</param>
+/// <param name="Package">Set when the class is served by an installed package through Packaged COM.</param>
 public sealed record ComResolution(string? Clsid, CheckStatus Status, string Detail, ComRegistration? Effective,
-    string? Server, IReadOnlyList<string> Notes);
+    string? Server, IReadOnlyList<string> Notes, PackagedComRegistration? Package = null);
 
 /// <summary>
 /// Resolves a COM handler the way the task host would find it: per-user
 /// registrations of the account the task runs as take precedence over the
 /// machine-wide class, and TreatAs redirects to another class. The task host
 /// is a native process, so the machine's native registry view is the one
-/// that counts; the other view is only reported.
+/// that counts; the other view is only reported. A class with no classic
+/// registration may be served by an installed package (Packaged COM, how
+/// Windows' in-box apps register their handlers). That registration is used
+/// only when exactly one package registers the class and its install folder
+/// could be read, and its server must stay inside that folder.
 /// </summary>
 public static class ComResolver
 {
     private const int MaxTreatAsHops = 4;
 
-    public static ComResolution Resolve(IComRegistry registry, string? rawClsid, IReadOnlyList<string> userSids, bool is64BitOperatingSystem)
+    public static ComResolution Resolve(IComRegistry registry, string? rawClsid, IReadOnlyList<string> userSids, bool is64BitOperatingSystem,
+        IPackagedComRegistry? packaged = null)
     {
         if (!WindowsPath.TryNormalizeClsid(rawClsid, out var clsid))
             return new(null, CheckStatus.Fail, $"\"{rawClsid}\" is not a valid CLSID, so nothing was looked up.", null, null, Array.Empty<string>());
@@ -28,6 +34,17 @@ public static class ComResolver
         var current = clsid;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         ComRegistration? effective = null;
+        PackagedComRegistration? package = null;
+        IReadOnlyList<PackagedComRegistration>? packages = null;
+        IReadOnlyList<PackagedComRegistration> Packages(string id)
+        {
+            if (packaged is null) return Array.Empty<PackagedComRegistration>();
+            try { return packaged.Read(id); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return new[] { new PackagedComRegistration(@"HKLM\SOFTWARE\Classes\PackagedCom\ClassIndex\" + id, id, "", null, false, null, null, ex.Message) };
+            }
+        }
 
         for (var hop = 0; hop <= MaxTreatAsHops; hop++)
         {
@@ -39,7 +56,14 @@ public static class ComResolver
             if (overriding.Length > 0)
             {
                 var who = string.Join(", ", overriding.Select(p => Accounts.Describe(p.Sid)));
-                if (machine.Exists)
+                if (!machine.Exists && hop == 0 && machine.Readable && (packages ??= Packages(current)).Any(p => p.Error is null))
+                {
+                    Finding(CheckStatus.Fail,
+                        $"A per-user registration of {current} for {who} overrides the class that package {packages.First(p => p.Error is null).PackageFullName} " +
+                        $"registers, so the task loads {ServerOf(overriding[0].Registration) ?? "(no server)"}. " +
+                        "Overriding a registered class per user is a known COM hijacking technique.");
+                }
+                else if (machine.Exists)
                 {
                     Finding(CheckStatus.Fail,
                         $"A per-user registration of {current} for {who} overrides the machine-wide one, so the task loads " +
@@ -62,9 +86,12 @@ public static class ComResolver
                 effective = null;
                 if (!machine.Readable)
                     Finding(CheckStatus.Unknown, $"Could not read {machine.Location}: {machine.Error ?? "access denied"}.");
+                else if (hop == 0 && (packages ??= Packages(current)).Count > 0)
+                    (effective, package) = FromPackage(packages, current, Finding);
                 else
                     Finding(CheckStatus.Warning,
-                        $"{current} is not registered, so the handler is unknown. The task cannot start it until something registers that class.");
+                        $"{current} is not registered (neither under CLSID nor by an installed package), so the handler is unknown. " +
+                        "The task cannot start it until something registers that class.");
             }
 
             foreach (var (sid, registration) in perUser.Where(p => !p.Registration.Readable))
@@ -106,11 +133,59 @@ public static class ComResolver
             notes.Add($"Out-of-process server: {effective.LocalServer32}");
 
         if (findings.Count == 0)
-            return new(clsid, CheckStatus.Pass, $"Registered machine-wide at {effective!.Location}: {server}. No per-user registration overrides it.",
-                effective, server, notes);
+            return new(clsid, CheckStatus.Pass, package is not null
+                    ? $"Registered by the installed package {package.PackageFullName} (Packaged COM, {package.Location}): {server}. No per-user registration overrides it."
+                    : $"Registered machine-wide at {effective!.Location}: {server}. No per-user registration overrides it.",
+                effective, server, notes, package);
         var worst = findings.MaxBy(f => Rank(f.Status)).Status;
         var detail = string.Join(" ", findings.OrderByDescending(f => Rank(f.Status)).Select(f => f.Text));
-        return new(clsid, worst, detail, effective, server, notes);
+        return new(clsid, worst, detail, effective, server, notes, package);
+    }
+
+    /// <summary>
+    /// The registration one package provides, with its server as a full path inside the
+    /// package's install folder. Anything less certain is reported, never assumed.
+    /// </summary>
+    private static (ComRegistration? Effective, PackagedComRegistration? Package) FromPackage(IReadOnlyList<PackagedComRegistration> packages,
+        string clsid, Action<CheckStatus, string> finding)
+    {
+        var failed = packages.FirstOrDefault(p => p.Error is not null);
+        if (failed is not null)
+        {
+            finding(CheckStatus.Unknown, $"The Packaged COM registration of {clsid} could not be read ({failed.Location}): {failed.Error}");
+            return (null, null);
+        }
+        if (packages.Count > 1)
+        {
+            finding(CheckStatus.Warning, $"{clsid} is registered by {packages.Count} packages ({string.Join(", ", packages.Select(p => p.PackageFullName))}), " +
+                "so which one serves the task is not certain.");
+            return (null, null);
+        }
+        var package = packages[0];
+        if (string.IsNullOrWhiteSpace(package.Server))
+        {
+            finding(CheckStatus.Warning, $"Package {package.PackageFullName} registers {clsid} ({package.Location}) but names no server for it.");
+            return (null, package);
+        }
+        var server = package.Server.Trim();
+        if (server.Contains(':') || server.StartsWith('\\') || server.StartsWith('/') || server.Any(char.IsControl)
+            || server.Split('\\', '/').Any(p => p is "." or ".." || p.TrimEnd('.', ' ').Length != p.Length))
+        {
+            finding(CheckStatus.Fail, $"Package {package.PackageFullName} registers {clsid} with the server \"{server}\", which is not a path inside the package. " +
+                "A packaged class must be served from its own package folder.");
+            return (null, package);
+        }
+        if (string.IsNullOrWhiteSpace(package.InstallLocation))
+        {
+            finding(CheckStatus.Unknown, $"Package {package.PackageFullName} registers {clsid} ({package.Location}), but where the package is installed " +
+                "could not be read, so its server file was not located or checked.");
+            return (null, package);
+        }
+        var full = package.InstallLocation.Trim().TrimEnd('\\') + "\\" + server;
+        var registration = package.ServerIsDll
+            ? new ComRegistration(package.Location, true, InprocServer32: full)
+            : new ComRegistration(package.Location, true, LocalServer32: "\"" + full + "\"");
+        return (registration, package);
     }
 
     private static string? ServerOf(ComRegistration registration) =>

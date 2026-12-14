@@ -183,8 +183,26 @@ public static class ServiceAnalysis
         var (afterProgram, afterArguments) = SplitCommand(after.ImagePath);
         return string.Equals(beforeArguments, afterArguments, StringComparison.Ordinal)
             && SameFileInProtectedFolder(beforeProgram, afterProgram, paths, ".exe")
-            && SameFileInProtectedFolder(before.ServiceDll, after.ServiceDll, paths, ".dll");
+            && SameFileInProtectedFolder(before.ServiceDll, after.ServiceDll, paths, ".dll")
+            && !IsVersionRollback(before, after, paths);
     }
+
+    /// <summary>
+    /// The program or DLL moved to an older (or the same-numbered) version
+    /// folder. Rolling a security product back to an older platform is a known
+    /// way to bring back fixed weaknesses, so it is never treated as routine.
+    /// </summary>
+    public static bool IsVersionRollback(ServiceDefinition before, ServiceDefinition after, SystemPaths paths)
+    {
+        var program = VersionedPaths.Analyze(SplitCommand(before.ImagePath).Program, SplitCommand(after.ImagePath).Program, paths);
+        var dll = VersionedPaths.Analyze(before.ServiceDll, after.ServiceDll, paths, ".dll");
+        return program is { Direction: not VersionDirection.Upgrade } || dll is { Direction: not VersionDirection.Upgrade };
+    }
+
+    /// <summary>The version-folder move of the service's program or DLL, if that is what changed.</summary>
+    public static VersionedMove? VersionedMoveOf(ServiceDefinition before, ServiceDefinition after, SystemPaths paths) =>
+        VersionedPaths.Analyze(SplitCommand(before.ImagePath).Program, SplitCommand(after.ImagePath).Program, paths)
+        ?? VersionedPaths.Analyze(before.ServiceDll, after.ServiceDll, paths, ".dll");
 
     public static bool IsPrivilegeGain(ServiceDefinition before, ServiceDefinition after) =>
         !IsLocalSystem(before.ObjectName) && IsLocalSystem(after.ObjectName);

@@ -71,6 +71,44 @@ public sealed class VerificationCoordinatorTests : IDisposable
     }
 
     [Fact]
+    public async Task RecognizedDefenderUpdate_PassesWithItsComponent_AndCarriesTheUpdatesCorrelation()
+    {
+        const string platform = @"C:\ProgramData\Microsoft\Windows Defender\Platform";
+        const string task = @"\Microsoft\Windows\Windows Defender\Windows Defender Cleanup";
+        const string args = "-IdleTask -TaskName WdCleanup";
+        string Program(string v) => $@"{platform}\{v}\MpCmdRun.exe";
+        var tasks = new FakeTaskSource();
+        tasks.Tasks[task] = new(TaskReadStatus.Found, ExecXml(Program("4.18.26110.10-0"), args));
+        var files = new FakeFiles();
+        files.Files[Program("4.18.26110.10-0")] = new(Program("4.18.26110.10-0"), true, 1, "AA", "4.18.26110.10", OriginalFilename: "MpCmdRun.exe",
+            Signature: new(SignatureState.Valid, SignatureKind.Embedded, "CN=Microsoft Windows Publisher, O=Microsoft Corporation, C=US", RevocationChecked: true));
+        var services = new FakeServiceSource();
+        services.Services["WinDefend"] = new(ServiceReadStatus.Found,
+            new ServiceDefinition(0x10, 2, $@"""{platform}\4.18.26110.10-0\MsMpEng.exe""", null, null, null));
+        var accounts = new FakeAccounts();
+        var engine = new PersistenceVerificationEngine(new IEntryVerifier[]
+        {
+            new ScheduledTaskVerifier(tasks, new FakeComRegistry(), accounts, files, Paths, null, services, new FakePathSecurity()),
+        }, accounts);
+        var store = new VerificationStore(StorePath);
+        PersistenceVerificationCoordinator? coordinator = null;
+        var hub = new AlertHub(Options.Create(new AlertDeliveryOptions()), new IAlertSink[] { new Forward(() => coordinator!) });
+        coordinator = new PersistenceVerificationCoordinator(engine, store, Options.Create(_options),
+            NullLogger<PersistenceVerificationCoordinator>.Instance, paths: Paths) { Alerts = hub };
+
+        var observation = Changed(task, ExecProjection(Program("4.18.26100.4-0"), args), ExecProjection(Program("4.18.26110.10-0"), args));
+        RaiseAlert(coordinator, hub, observation);
+        await DrainAsync(coordinator);
+
+        var outcome = hub.Snapshot().Alerts.Single(a => a.Code == PersistenceVerificationCoordinator.PassedCode);
+        Assert.Equal(AlertSeverity.Info, outcome.Severity);
+        Assert.Contains("Recognized update: Microsoft Defender platform 4.18.26100.4-0 → 4.18.26110.10-0", outcome.Message, StringComparison.Ordinal);
+        Assert.Equal(ChangeCorrelation.KeyFor(observation, Paths), outcome.Correlation);
+        Assert.NotNull(outcome.Correlation);
+        Assert.Equal("Microsoft Defender platform 4.18.26100.4-0 → 4.18.26110.10-0", Assert.Single(Assert.Single(VerificationStore.Read(StorePath)).Runs).Component);
+    }
+
+    [Fact]
     public async Task SuspiciousOutcome_RaisesACriticalAlert()
     {
         _machine.Files.Add(Dll, new SignatureEvidence(SignatureState.Invalid, SignatureKind.Catalog, Problem: "bad"));
@@ -189,7 +227,7 @@ public sealed class VerificationCoordinatorTests : IDisposable
     }
 
     [Fact]
-    public async Task OtherAlerts_AreNotRecorded()
+    public async Task OtherModulesAndUnstagedAlerts_AreNotRecorded_WhileUnverifiableEntries_KeepTheirEvidenceWithoutAVerdict()
     {
         var (coordinator, hub) = Create();
         var registry = new PersistenceObservation("Registry/HKLM/Registry64/Run", "App", PersistenceChangeKind.Added, null, "REG_SZ: app.exe", DateTimeOffset.UtcNow);
@@ -198,8 +236,12 @@ public sealed class VerificationCoordinatorTests : IDisposable
         hub.Publish("Canary", "ENTRY_CHANGED", AlertSeverity.Warning, "spoof", "x", TriggerTimeChanged().Resource);
         await DrainAsync(coordinator);
 
-        Assert.False(File.Exists(StorePath));
-        Assert.Empty(coordinator.Store.Records);
+        // The Run key's full evidence is kept for exports, but no verifier applies, so there is no run and no VERIFY_* alert.
+        var record = Assert.Single(coordinator.Store.Records);
+        Assert.Equal(registry.Resource, record.Resource);
+        Assert.Equal("REG_SZ: app.exe", record.Original.After);
+        Assert.Empty(record.Runs);
+        Assert.DoesNotContain(hub.Snapshot().Alerts, a => a.Code.StartsWith("VERIFY_", StringComparison.Ordinal));
     }
 
     [Fact]

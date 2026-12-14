@@ -36,6 +36,40 @@ public class HostsProxyFuzzTests
         "Unrecognized", "ProxyEnabled", "ProxyServer", "ProxyBypass", "AutoConfigEnabled", "AutoConfigURL", "AutoDetect",
     };
 
+    private const string TailscaleBlock =
+        "127.0.0.1 localhost\r\n# TailscaleHostsSectionStart\r\n# This section contains MagicDNS entries for Tailscale.\r\n" +
+        "# Do not edit this section manually.\r\n\r\n100.86.83.55 desktop-a desktop-a.tail760411.ts.net\r\n" +
+        "fd7a:115c:a1e0::5 laptop-b laptop-b.tail760411.ts.net\r\n\r\n# TailscaleHostsSectionEnd\r\n";
+
+    private static readonly string[] TailscaleWords =
+    {
+        "# TailscaleHostsSectionStart", "# TailscaleHostsSectionEnd", "100.64.0.0", "100.127.255.255", "100.128.0.1", "fd7a:115c:a1e0::1",
+        "fd7a:115c:a1e1::1", "::ffff:100.86.83.55", ".ts.net", "ts.net", ".tail760411.ts.net", ".other.ts.net", "desktop-a", "\r\n", "\n", " ", "#",
+    };
+
+    [Fact]
+    public void TailscaleBlock_AnyText_IsRecognizedOnlyWhenEveryEntryIsMagicDns()
+    {
+        Fuzzer.RunText(3000, r => r.Chance(0.3) ? r.Text(TailscaleWords, 10, 60) : r.Mutate(TailscaleBlock, TailscaleWords), text =>
+        {
+            var section = TailscaleHosts.Parse(text);
+            if (section is not { WellFormed: true }) return;
+            Assert.Empty(section.Problems);
+            // An empty block is well-formed but names no tailnet, so it explains nothing.
+            if (section.Tailnet is null)
+            {
+                Assert.Empty(section.Entries);
+                return;
+            }
+            Assert.EndsWith(".ts.net", section.Tailnet, StringComparison.Ordinal);
+            foreach (var (host, addresses) in section.Entries)
+            {
+                Assert.True(host.EndsWith("." + section.Tailnet, StringComparison.Ordinal) || !host.Contains('.'), host);
+                Assert.All(addresses, a => Assert.True(TailscaleHosts.InTailscaleRange(IPAddress.Parse(a)), a));
+            }
+        });
+    }
+
     [Fact]
     public void HostsFile_AnyText_ParsesToNormalizedEntries()
     {

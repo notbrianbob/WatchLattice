@@ -345,6 +345,75 @@ update host.
 5. From the hub folder, `.\ScanAlways.Protection.Service.exe --export-all -`
    prints the same file and exits with `0`.
 
+## Next release
+
+These cover the changes made after the 2026-12-14 alert export, where a
+Defender platform update (4.18.26100.4-0 → 4.18.26110.10-0) raised four
+critical alerts. Some values in the new trusted definitions could not be
+confirmed without a Windows machine; steps 1, 4 and 6 check them.
+
+1. **Defender's signer and file details.** In PowerShell:
+
+   ```powershell
+   $f = Get-ChildItem 'C:\ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe' | Sort-Object FullName | Select-Object -Last 1
+   (Get-AuthenticodeSignature $f.FullName).SignerCertificate.Subject
+   $f.VersionInfo | Format-List OriginalFilename, FileVersion
+   ```
+
+   The subject starts with `CN=Microsoft Windows Publisher`, the original
+   file name is `MpCmdRun.exe` and the file version starts with the version
+   in the folder name. If any differs, send it over: the trusted definition
+   needs fixing.
+2. **Defender tasks verify.** On the dashboard's Alerts tab, select one of the
+   Dec 14 *Windows Defender Verification* alerts and choose **Verify entry**.
+   It comes out *Checks passed*, or *Needs review* only because of checks
+   marked *Unknown* (your account can't read something). It is never
+   *Suspicious*. **View verification details…** shows *Folder permissions*,
+   *File identity* and *Component services* checks.
+3. **The next Defender platform update.** When Defender next updates its
+   platform (check `Get-MpComputerStatus | Select AMProductVersion`), the
+   Alerts tab shows the WinDefend, MDCoreSvc and four task alerts in **one
+   row**, Info: *service updated in place* / *program updated in place*,
+   and *Verification passed* alerts that say *Recognized update: Microsoft
+   Defender platform … → …*. No Critical alert.
+4. **SoftLanding's package.** In PowerShell:
+
+   ```powershell
+   Get-ChildItem 'HKLM:\SOFTWARE\Classes\PackagedCom\ClassIndex\{F576B2F9-7850-4226-ADB0-E5993FED4F02}' | Select-Object PSChildName
+   Get-ItemProperty 'HKLM:\SOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\PackageRepository\Packages\MicrosoftWindows.Client.CBS_*' | Select-Object PSChildName, Path
+   (Get-AuthenticodeSignature 'C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SoftLandingTask\SoftLandingTask.exe').SignerCertificate.Subject
+   ```
+
+   The first lists one `MicrosoftWindows.Client.CBS_…_cw5n1h2txyewy`
+   package, the second shows its `Path` as
+   `C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy`, and
+   the subject starts with `CN=Microsoft Windows`. Send over anything
+   different.
+5. **SoftLanding alerts.** The next time Windows re-creates a
+   `\SoftLanding\<SID>\…` task, its `ENTRY_ADDED` is Info (*Windows feature
+   task*) and its verification passes. Removals stay Info as before.
+6. **Tailscale.** In PowerShell:
+
+   ```powershell
+   (Get-CimInstance Win32_Service -Filter "Name='Tailscale'").PathName
+   (Get-AuthenticodeSignature 'C:\Program Files\Tailscale\tailscaled.exe').SignerCertificate.Subject
+   ```
+
+   The path is `"C:\Program Files\Tailscale\tailscaled.exe"`. If the subject's
+   `CN=` or `O=` is not `Tailscale Inc.`, put it in
+   `HostsProxyWatchdog:TailscalePublishers`, or the next MagicDNS change stays
+   a Warning. With it right, a device joining or leaving the tailnet gives an
+   Info *Hosts file changed: Tailscale MagicDNS entries* alert.
+7. **Alert archive.** After a day, the folder of the alert feed has an
+   `alerts-archive` folder with `alerts-<date>.jsonl` files. From the hub
+   folder, run
+   `.\ScanAlways.Protection.Service.exe --export-alerts $env:USERPROFILE\persistence.csv --archive --since 30d --module Persistence`:
+   it includes alerts older than the last 500.
+8. **Export evidence.** Export the Alerts tab as CSV and open it in Excel.
+   The Defender rows have `Correlation` filled and, for verified alerts,
+   `VerificationOutcome`, `Checks`, `Before` and `After` with the complete
+   task definitions (no *… (truncated)*).
+
 ## Already covered
 
 Steps 1 to 6 of [the dashboard checks](dashboard.md#what-needs-checking-on-windows)

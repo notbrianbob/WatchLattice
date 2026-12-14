@@ -61,6 +61,33 @@ public class PersistenceFuzzTests
         + "<Settings><Enabled>true</Enabled></Settings><Actions Context=\"Author\"><Exec><Command>%windir%\\system32\\defrag.exe</Command><Arguments>-c -h</Arguments></Exec>"
         + "<ComHandler><ClassId>{0358B920-0AC7-461F-98F4-58E32CD89148}</ClassId><Data><![CDATA[$(Arg0)]]></Data></ComHandler></Actions></Task>";
 
+    private static readonly string[] VersionWords =
+    {
+        @"C:\ProgramData\Microsoft\Windows Defender\Platform\", "4.18.26100.4-0", "4.18.26110.10-0", "1.0", "1", "-", ".", "..", "\\", "/",
+        "~", "MpCmdRun.exe", "%ProgramData%", "\"", " ", "\uff11", "99999999999",
+    };
+
+    [Fact]
+    public void VersionedMoves_AnyPaths_AreRecognizedOnlyBetweenPlainVersionFolders()
+    {
+        const string before = @"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26100.4-0\MpCmdRun.exe";
+        Fuzzer.Run(4000, r => (Before: r.Chance(0.5) ? before : r.Mutate(before, VersionWords), After: r.Mutate(before, VersionWords)), input =>
+        {
+            var move = VersionedPaths.Analyze(input.Before, input.After, Paths);
+            FolderVersion.TryParse(input.After, out _);
+            if (move is null) return;
+            foreach (var path in new[] { move.BeforePath, move.AfterPath })
+            {
+                Assert.Matches(@"\A[A-Za-z]:\\", path);
+                Assert.DoesNotContain(path.Split('\\'), part => part is "." or ".." || part.EndsWith('.') || part.Contains('~'));
+            }
+            Assert.True(FolderVersion.TryParse(move.From.Text, out _) && FolderVersion.TryParse(move.To.Text, out _));
+            var back = VersionedPaths.Analyze(input.After, input.Before, Paths)!;
+            Assert.Equal(move.Direction switch { VersionDirection.Upgrade => VersionDirection.Downgrade, VersionDirection.Downgrade => VersionDirection.Upgrade, _ => VersionDirection.Same },
+                back.Direction);
+        });
+    }
+
     [Fact]
     public void Resolve_AnyText_NeverThrows_AndOnlyEverNamesCanonicalLocalPaths()
     {

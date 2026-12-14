@@ -173,10 +173,22 @@ spreadsheet or *JSON* for scripts and tickets.
 | `AlertId` | The newest occurrence's ID, the same one the Event Log entry carries. |
 | `EventId` | Its [Event Log ID](event-log.md#event-ids). |
 | `AttackTechniques` | The [MITRE ATT&CK techniques](attack-coverage.md) the alert is evidence of (comma-separated in CSV, a list in JSON), or empty. |
+| `Correlation`, `RelatedAlertIds` | The event the alert belongs to, for example one Defender platform update (`update:<root>\|<from>\|<to>`), and in a grouped row the IDs of the event's other alerts. |
+| `VerificationOutcome`, `VerificationSummary`, `VerifiedAtUtc`, `VerifiedAs`, `Component` | For persistence alerts with stored evidence: the newest verification's outcome (*Not verified* when none ran), when and as whom it ran, and a recognized update. |
+| `Checks`, `LoggedChanges`, `ChangesSinceAlert` | Every check with its status and detail, and each changed field before and after. |
+| `Before`, `After`, `CurrentDefinition` | The complete definitions logged with the alert and the current task XML, never shortened the way alert messages are. |
+| `Targets`, `VerificationErrors`, `VerificationRuns` | Each action's path, hash, version, signer, package and folder permissions; errors; and every run. |
 
 The JSON file also has `version` (1), `exportedAt`, `grouped`, the row and
-alert counts, and for each row an `occurrences` list with every alert's ID,
-time, severity and title. CSV files are UTF-8 with a byte order mark, so
+alert counts, and for each row `correlation`, `evidence` and an `occurrences`
+list with every alert's ID, time, severity, title, module, code, resource,
+message and evidence.
+
+Alerts that belong to one event (all the alerts of one Defender platform
+update: two services, four tasks and their verifications) share one row when
+**Group repeats** is on. The row shows the most severe of them, so a failing
+check is never hidden by passing ones, and every alert stays in the feed, the
+archive, the Event Log and the export. CSV files are UTF-8 with a byte order mark, so
 Excel shows non-English file names correctly.
 
 Alert text can contain file and task names that whoever created them chose.
@@ -205,6 +217,21 @@ account the installer gave the feed to (and SYSTEM) can read the feed, so run
 it as that user; it needs no administrator rights. Exit codes: `0` written,
 `1` the feed could not be read, `2` bad arguments or the file could not be
 written.
+
+`--archive` adds the [alert archive](alerts-and-tray.md#alert-archive), for
+alerts older than the feed keeps. Filters narrow the export, and combine:
+
+| Switch | Keeps alerts |
+|---|---|
+| `--since`, `--until` | At or after / before a time: ISO 8601 (`2026-12-14T13:00:00-08:00`) or days back (`7d`). |
+| `--module`, `--code` | Of that module or code (`Persistence`, `VERIFY_SUSPICIOUS`). |
+| `--severity` | Of that severity or higher (`info`, `warning`, `critical`). |
+| `--resource`, `--correlation`, `--text` | Whose resource, correlation, or title or message contains the text. |
+| `--alert-id` | With that ID, and the verification alerts that name it. |
+
+```powershell
+.\ScanAlways.Protection.Service.exe --export-alerts defender.csv --archive --since 90d --text "Windows Defender" --group
+```
 
 ## Export all data for an AI review
 
@@ -282,9 +309,9 @@ Most repeated:
 ```
 
 The counts come from the hub's alert history, which keeps the newest
-`Alerts:HistoryLimit` alerts (200 by default). On a very busy day older alerts
+`Alerts:HistoryLimit` alerts (500 by default). On a very busy day older alerts
 roll out of it, and the summary says so and from when it counts; the Windows
-Event Log still has all of them.
+Event Log and the [alert archive](alerts-and-tray.md#alert-archive) still have all of them.
 
 If the PC was off or asleep at the usual time, the missed summary is written
 about a minute after the hub next starts. A new install waits for the first

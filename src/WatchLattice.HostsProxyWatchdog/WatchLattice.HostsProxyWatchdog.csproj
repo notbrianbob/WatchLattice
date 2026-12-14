@@ -12,6 +12,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\WatchLattice.Common\WatchLattice.Common.csproj" />
+    <!-- Signature, folder-permission and service readers, to verify Tailscale's install before its hosts entries are explained. -->
+    <ProjectReference Include="..\WatchLattice.Persistence\WatchLattice.Persistence.csproj" />
   </ItemGroup>
 
 </Project>

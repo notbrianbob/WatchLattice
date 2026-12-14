@@ -53,7 +53,8 @@ public sealed class AlertExportTests : IDisposable
         Assert.StartsWith("2026-10-17T16:09:00.0000000Z,2026-10-17T16:09:00.0000000Z,1,Critical,Persistence,ENTRY_CHANGED,Firewall,", lines[1]);
         Assert.Contains(",\"'=cmd|'/C calc'!A0, then more\",", lines[2]);
         Assert.Contains(",2,Warning,", lines[2]);
-        Assert.EndsWith($",New,2,{alerts[1].Id},5003,", lines[2]);
+        var empty = new string(',', AlertExport.EvidenceColumns.Length + 2);
+        Assert.EndsWith($",New,2,{alerts[1].Id},5003,{empty}", lines[2]);
     }
 
     [Fact]
@@ -89,7 +90,7 @@ public sealed class AlertExportTests : IDisposable
 
         using var csv = new StringWriter();
         AlertExport.Write(csv, rows, AlertExportFormat.Csv, grouped: true, Start);
-        Assert.EndsWith(",5002,T1547.001", csv.ToString().Split("\r\n")[1]);
+        Assert.EndsWith(",5002,T1547.001" + new string(',', AlertExport.EvidenceColumns.Length + 2), csv.ToString().Split("\r\n")[1]);
 
         using var json = new StringWriter();
         AlertExport.Write(json, rows, AlertExportFormat.Json, grouped: true, Start);

@@ -164,3 +164,55 @@ public static class Accounts
         _ => sid,
     };
 }
+
+public enum PathSecurityState
+{
+    /// <summary>Only SYSTEM, Administrators, TrustedInstaller and service accounts can change the file or its folders, and no folder on the way is a link.</summary>
+    Protected,
+    /// <summary>Another account can replace or change the file, plant files next to it, or change the folders' permissions.</summary>
+    WritableByOthers,
+    /// <summary>The permissions could not all be read, so nothing is concluded.</summary>
+    Unknown,
+}
+
+/// <summary>
+/// Who can change a file and the folders that lead to it, and whether any of
+/// those folders is a link (reparse point) that sends the path elsewhere.
+/// </summary>
+/// <param name="Writers">For each account that can make a change, what it can do, e.g. "S-1-5-32-545 (Users): create files in C:\Tools".</param>
+/// <param name="WriterSids">The SIDs in <paramref name="Writers"/>, so a caller can tell an entry's own account from others.</param>
+/// <param name="ReparsePoints">The file or folders on the path that are links, junctions or mount points.</param>
+/// <param name="Checked">Every file and folder whose permissions were read.</param>
+public sealed record PathSecurityEvidence(string Path, PathSecurityState State, IReadOnlyList<string> Writers,
+    IReadOnlyList<string> ReparsePoints, IReadOnlyList<string> Checked, string? Problem = null, IReadOnlyList<string>? WriterSids = null)
+{
+    public static PathSecurityEvidence Unavailable(string path, string problem) =>
+        new(path, PathSecurityState.Unknown, Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(), problem);
+}
+
+/// <summary>Reads the permissions and link attributes of a file and its folders, read-only.</summary>
+public interface IPathSecurityInspector
+{
+    /// <summary>Who can change the file and each folder above it, and any links on the way.</summary>
+    /// <param name="filePath">A canonical local path from <see cref="WindowsPath.Resolve"/>.</param>
+    PathSecurityEvidence Inspect(string filePath);
+}
+
+/// <summary>
+/// A COM class registered by an installed package (Packaged COM, used by
+/// Windows' own in-box apps), as read from
+/// <c>HKLM\SOFTWARE\Classes\PackagedCom</c>.
+/// </summary>
+/// <param name="PackageFullName">The package that registers the class, e.g. <c>MicrosoftWindows.Client.CBS_1000.26100.…_x64__cw5n1h2txyewy</c>.</param>
+/// <param name="Server">The package-relative executable or DLL that serves the class.</param>
+/// <param name="InstallLocation">Where the package is installed, when it could be read; never guessed.</param>
+public sealed record PackagedComRegistration(string Location, string Clsid, string PackageFullName, string? Server, bool ServerIsDll,
+    string? DisplayName, string? InstallLocation, string? Error = null);
+
+/// <summary>Reads Packaged COM class registrations without activating anything.</summary>
+public interface IPackagedComRegistry
+{
+    /// <summary>Every package that registers the class (normally one); empty when none does.</summary>
+    /// <param name="clsid">A canonical CLSID.</param>
+    IReadOnlyList<PackagedComRegistration> Read(string clsid);
+}

@@ -558,7 +558,8 @@ internal sealed class DashboardWindow : Form
         _export.Enabled = false;
         try
         {
-            await Task.Run(() => AlertExport.WriteFile(path, rows, format, grouped, DateTimeOffset.UtcNow));
+            // Full evidence (complete definitions and every verification check) goes with each persistence alert.
+            await Task.Run(() => AlertExport.WriteFile(path, rows, format, grouped, DateTimeOffset.UtcNow, VerificationExportEvidence.From(_findings)));
             if (!IsDisposed) _exportNote.Text = $"Exported {rows.Count} row(s) ({rows.Sum(r => r.Count)} alert(s)) to {path}.";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)

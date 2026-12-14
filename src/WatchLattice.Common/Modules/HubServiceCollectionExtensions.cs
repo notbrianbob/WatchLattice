@@ -38,6 +38,10 @@ public static class HubServiceCollectionExtensions
         services.AddSingleton<IAlertSink>(sp => sp.GetRequiredService<EventLogAlertService>());
         services.AddHostedService(sp => sp.GetRequiredService<EventLogAlertService>());
         services.TryAddSingleton(TimeProvider.System);
+        services.AddOptions<AlertArchiveOptions>().Bind(configuration.GetSection(AlertArchiveOptions.SectionName));
+        services.AddSingleton<AlertArchiveService>();
+        services.AddSingleton<IAlertSink>(sp => sp.GetRequiredService<AlertArchiveService>());
+        services.AddHostedService(sp => sp.GetRequiredService<AlertArchiveService>());
         services.AddOptions<DailySummaryOptions>().Bind(configuration.GetSection(DailySummaryOptions.SectionName));
         services.AddHostedService<DailySummaryService>();
         foreach (var module in enabled)

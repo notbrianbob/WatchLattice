@@ -5,7 +5,7 @@ namespace WatchLattice.Persistence.Verification;
 /// <summary>What one mechanism's verifier found.</summary>
 public sealed record VerifierResult(IReadOnlyList<VerificationCheck> Checks, IReadOnlyList<FieldChange> LoggedChanges,
     IReadOnlyList<FieldChange> ChangesSinceAlert, IReadOnlyList<ActionEvidence> Actions, string? CurrentDefinition,
-    IReadOnlyList<string> Errors);
+    IReadOnlyList<string> Errors, string? Component = null);
 
 /// <summary>
 /// Verifies one kind of persistence entry (scheduled tasks and services today;
@@ -88,7 +88,7 @@ public sealed class PersistenceVerificationEngine
         var (outcome, summary) = Assess(result.Checks);
         return new VerificationRun(Guid.NewGuid(), trigger, checkedAs, started, _time.GetUtcNow(), verifier.Mechanism,
             outcome, summary, result.Checks, result.LoggedChanges, result.ChangesSinceAlert, result.Actions,
-            result.CurrentDefinition, result.Errors);
+            result.CurrentDefinition, result.Errors, result.Component);
     }
 
     /// <summary>

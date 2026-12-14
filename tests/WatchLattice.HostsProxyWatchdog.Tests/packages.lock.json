@@ -223,6 +223,13 @@
       "watchlattice.hostsproxywatchdog": {
         "type": "Project",
         "dependencies": {
+          "WatchLattice.Common": "[0.0.0-dev, )",
+          "WatchLattice.Persistence": "[0.0.0-dev, )"
+        }
+      },
+      "watchlattice.persistence": {
+        "type": "Project",
+        "dependencies": {
           "WatchLattice.Common": "[0.0.0-dev, )"
         }
       }
