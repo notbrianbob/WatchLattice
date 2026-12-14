@@ -193,6 +193,7 @@ public sealed record PathSecurityEvidence(string Path, PathSecurityState State, 
 /// <summary>Reads the permissions and link attributes of a file and its folders, read-only.</summary>
 public interface IPathSecurityInspector
 {
+    /// <summary>Who can change the file and each folder above it, and any links on the way.</summary>
     /// <param name="filePath">A canonical local path from <see cref="WindowsPath.Resolve"/>.</param>
     PathSecurityEvidence Inspect(string filePath);
 }

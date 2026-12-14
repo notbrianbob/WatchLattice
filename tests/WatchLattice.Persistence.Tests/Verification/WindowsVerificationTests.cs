@@ -237,7 +237,7 @@ public sealed class WindowsVerificationTests
     {
         if (!OperatingSystem.IsWindows()) return;
         var inspector = new WindowsPathSecurityInspector();
-        var system = inspector.Inspect(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "kernel32.dll"));
+        var system = inspector.Inspect(Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.System), "kernel32.dll"));
         _output.WriteLine($"{system.State}: {string.Join("; ", system.Writers)} {system.Problem}");
         Assert.Equal(PathSecurityState.Protected, system.State);
         Assert.Empty(system.ReparsePoints);

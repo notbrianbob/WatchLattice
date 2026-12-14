@@ -95,11 +95,8 @@ public static class TailscaleHosts
                 tailnet ??= net;
                 if (net != tailnet) problems.Add($"line {i + 1} names a second tailnet, {net}");
             }
-            foreach (var name in shortNames)
-            {
-                if (!fqdns.Any(f => f!.Split('.')[0] == name))
-                    problems.Add($"line {i + 1} maps the short name {name} without its MagicDNS name");
-            }
+            foreach (var name in shortNames.Where(n => !fqdns.Any(f => f!.Split('.')[0] == n)))
+                problems.Add($"line {i + 1} maps the short name {name} without its MagicDNS name");
             foreach (var name in names)
             {
                 if (!entries.TryGetValue(name!, out var set)) entries[name!] = set = new SortedSet<string>(StringComparer.Ordinal);

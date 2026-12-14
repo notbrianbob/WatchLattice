@@ -287,9 +287,8 @@ public static class TaskComparison
         try { changes = CompareLogged(before, after); }
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return null; }
         var moves = new List<VersionedMove>();
-        foreach (var change in changes)
+        foreach (var change in changes.Where(c => !IsTimingChange(c)))
         {
-            if (IsTimingChange(change)) continue;
             if (change.Area != ChangeArea.Action || !ExecuteField.IsMatch(change.Field)) return null;
             if (VersionedPaths.Analyze(change.Before, change.After, paths) is not { } move) return null;
             moves.Add(move);

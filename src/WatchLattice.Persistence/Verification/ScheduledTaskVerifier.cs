@@ -264,8 +264,9 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
                     else if (strict)
                         checks.Add(new(prefix + "publisher", $"Publisher {label}", CheckStatus.Unknown,
                             "Without a valid signature the publisher cannot be confirmed, so the trusted definition does not apply."));
-                    if (folderVersion is not null && context.Versioned is not null)
-                        checks.Add(FileChecks.IdentityCheck(prefix, label, file, context.Versioned.Program, folderVersion));
+                    // folderVersion is only set for a trusted versioned definition.
+                    if (folderVersion is not null)
+                        checks.Add(FileChecks.IdentityCheck(prefix, label, file, context.Versioned!.Program, folderVersion));
                 }
                 if (file.Exists)
                 {

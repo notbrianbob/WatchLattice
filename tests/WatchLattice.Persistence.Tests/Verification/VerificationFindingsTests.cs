@@ -161,9 +161,8 @@ public sealed class VerificationFindingsTests : IDisposable
         await WriteHubRecordAsync(alert);
         var evidence = VerificationExportEvidence.From(new VerificationFindings(HubPath, ManualPath));
 
-        foreach (var row in new[] { alert, OutcomeAlert(alert.Id) })
+        foreach (var values in new[] { alert, OutcomeAlert(alert.Id) }.Select(row => evidence.For(row)!))
         {
-            var values = evidence.For(row)!;
             Assert.Equal(TriggerTimeChanged().Before, values["Before"]);
             Assert.Equal(TriggerTimeChanged().After, values["After"]);
             Assert.Equal(VerificationFindings.OutcomeText(VerificationOutcome.ChecksPassed), values["VerificationOutcome"]);
