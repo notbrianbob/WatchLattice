@@ -33,10 +33,20 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
     private readonly IFileInspector _files;
     private readonly SystemPaths _paths;
     private readonly IReadOnlyList<string> _familiarPublishers;
+    private readonly IServiceSource? _services;
+    private readonly IPathSecurityInspector? _pathSecurity;
+    private readonly IPackagedComRegistry? _packagedCom;
 
+    /// <param name="services">Reads the services of versioned components, to corroborate their tasks' updates. Without it, those updates stay inconclusive.</param>
+    /// <param name="pathSecurity">Reads target folders' permissions. Without it, trusted versioned and packaged definitions stay inconclusive.</param>
+    /// <param name="packagedCom">Reads Packaged COM registrations, for handlers Windows' in-box packages serve.</param>
     public ScheduledTaskVerifier(IScheduledTaskSource tasks, IComRegistry registry, IAccountResolver accounts,
-        IFileInspector files, SystemPaths paths, IEnumerable<string>? familiarPublishers = null)
+        IFileInspector files, SystemPaths paths, IEnumerable<string>? familiarPublishers = null,
+        IServiceSource? services = null, IPathSecurityInspector? pathSecurity = null, IPackagedComRegistry? packagedCom = null)
     {
+        _services = services;
+        _pathSecurity = pathSecurity;
+        _packagedCom = packagedCom;
         _tasks = tasks;
         _registry = registry;
         _accounts = accounts;
@@ -58,6 +68,11 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
         var evidence = new List<ActionEvidence>();
         IReadOnlyList<FieldChange> logged = Array.Empty<FieldChange>();
         IReadOnlyList<FieldChange> since = Array.Empty<FieldChange>();
+        var path = observation.EntryId;
+        var versioned = TrustedBaseline.FindVersioned(path);
+        var packaged = TrustedBaseline.FindPackagedCom(path);
+        IReadOnlyList<VersionedMove>? moves = null;
+        string? component = null;
 
         // 1. What the alert itself recorded: historical state, independent of what the task looks like now.
         TaskFacts? loggedAfter = null;
@@ -68,8 +83,9 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
             {
                 if (observation.Before is not null) TaskFacts.FromProjection(observation.Before);
                 logged = TaskComparison.CompareLogged(observation.Before, observation.After);
+                moves = TaskComparison.VersionedUpdate(observation.Before, observation.After, _paths);
             }
-            checks.Add(LoggedChangeCheck(observation, logged));
+            checks.Add(LoggedChangeCheck(observation, logged, moves, versioned));
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
@@ -77,9 +93,10 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
             checks.Add(new("logged-change", "Change in the alert", CheckStatus.Unknown,
                 "The definition logged with the alert could not be read, so the change could not be broken down: " + ex.Message));
         }
+        if (versioned is not null && moves is [var first, ..] && moves.All(m => m.Direction == VersionDirection.Upgrade))
+            component = $"{versioned.Component} {first.From} → {first.To}";
 
         // 2. The task as it is now.
-        var path = observation.EntryId;
         if (!WindowsPath.IsValidTaskPath(path))
         {
             checks.Add(new("task", "Current task", CheckStatus.Unknown, "The alert does not name a valid task path, so nothing was looked up."));
@@ -104,6 +121,7 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
         }
 
         TaskFacts current;
+        // The full definition is kept (the store trims evidence to its own limit and says so).
         var definition = read.Xml!.Length <= MaxDefinitionChars ? read.Xml : read.Xml[..MaxDefinitionChars] + "… (truncated)";
         try { current = TaskFacts.FromXml(read.Xml!); }
         catch (Exception ex) when (ex is XmlException or InvalidDataException)
@@ -122,26 +140,40 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
             checks.Add(SinceAlertCheck(since, unresolved));
         }
 
-        // 4. Known configuration: the trusted baseline, or unchanged from what was recorded before the alert.
+        // 4. Known configuration: the trusted baseline, a trusted versioned or packaged definition,
+        //    or unchanged from what was recorded before the alert.
         var trusted = TrustedBaseline.Find(path);
-        checks.Add(KnownConfigurationCheck(observation, logged, current, trusted));
+        string? packagedUser = null;
+        if (versioned is not null) checks.Add(VersionedConfigurationCheck(current, versioned));
+        else if (packaged is not null && packaged.Covers(path, out packagedUser)) checks.Add(PackagedConfigurationCheck(current, packaged, packagedUser!));
+        else checks.Add(KnownConfigurationCheck(observation, logged, current, trusted));
 
         // 5. Every action.
         var runAs = RunAsSids(current, out var principalNote);
+        var privileged = RunsPrivileged(current);
         if (current.Actions.Count == 0)
             checks.Add(new("actions", "Actions", CheckStatus.Warning, "The task has no actions."));
         for (var i = 0; i < current.Actions.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var expected = trusted is not null && i < trusted.Actions.Count ? trusted.Actions[i] : null;
-            evidence.Add(await VerifyActionAsync(i, current.Actions[i], path, current, runAs, principalNote, expected, trusted, checks, cancellationToken)
+            var context = new ActionContext(path, trusted, expected, i == 0 ? versioned : null, i == 0 && packagedUser is not null ? packaged : null, privileged);
+            evidence.Add(await VerifyActionAsync(i, current.Actions[i], current, runAs, principalNote, context, checks, cancellationToken)
                 .ConfigureAwait(false));
         }
-        return new(checks, logged, since, evidence, definition, errors);
+
+        // 6. A versioned component moves as a whole: its own service must run from the same version folder.
+        if (versioned is not null)
+            checks.Add(ComponentCheck(versioned, evidence.FirstOrDefault()?.ResolvedPath));
+        return new(checks, logged, since, evidence, definition, errors, component);
     }
 
-    private async Task<ActionEvidence> VerifyActionAsync(int index, TaskAction action, string taskPath, TaskFacts task,
-        IReadOnlyList<string> runAs, string? principalNote, TrustedAction? expected, TrustedTask? trusted,
+    /// <summary>What a single action is checked against.</summary>
+    private sealed record ActionContext(string TaskPath, TrustedTask? Trusted, TrustedAction? Expected, TrustedVersionedTask? Versioned,
+        TrustedPackagedComTask? Packaged, bool Privileged);
+
+    private async Task<ActionEvidence> VerifyActionAsync(int index, TaskAction action, TaskFacts task,
+        IReadOnlyList<string> runAs, string? principalNote, ActionContext context,
         List<VerificationCheck> checks, CancellationToken cancellationToken)
     {
         var n = index + 1;
@@ -153,19 +185,22 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
         string? rawTarget;
         string? clsid = null;
         string? location = null;
+        PackagedComRegistration? package = null;
         ResolvedPath resolved;
         var accountVariables = AccountVariables(runAs);
 
         switch (action.Kind)
         {
             case TaskActionKinds.ComHandler:
-                var com = ComResolver.Resolve(_registry, action.ClassId, runAs, _paths.Is64BitOperatingSystem);
+                var com = ComResolver.Resolve(_registry, action.ClassId, runAs, _paths.Is64BitOperatingSystem, _packagedCom);
                 clsid = com.Clsid;
                 location = com.Effective?.Location;
+                package = com.Package;
                 notes.AddRange(com.Notes);
                 checks.Add(new(prefix + "registration", $"COM registration {label}", com.Status, com.Detail));
+                if (context.Packaged is not null) checks.Add(PackageCheck(prefix, label, context.Packaged, com));
                 rawTarget = com.Server;
-                if (rawTarget is null) return new(index, action.Kind, action.Describe(), clsid, location, null, null, null, notes);
+                if (rawTarget is null) return new(index, action.Kind, action.Describe(), clsid, location, null, null, null, notes, Package: package?.PackageFullName);
                 resolved = WindowsPath.Resolve(rawTarget, _paths, accountVariables, _files.Exists,
                     defaultExtension: com.Effective?.InprocServer32 is not null ? ".dll" : ".exe");
                 break;
@@ -187,12 +222,23 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
         if (resolved.Note.Length > 0) notes.Add(resolved.Note);
         var what = action.Kind == TaskActionKinds.ComHandler ? "Handler file" : "Program";
 
-        if (expected is not null)
-            checks.Add(BaselineTargetCheck(prefix, label, action, clsid, resolved, expected));
-        else if (trusted is null && taskPath.StartsWith(@"\Microsoft\Windows\", StringComparison.OrdinalIgnoreCase) && resolved.Path is not null)
+        FolderVersion? folderVersion = null;
+        if (context.Versioned is not null)
+            checks.Add(VersionedTargetCheck(prefix, label, action, rawTarget, resolved, context.Versioned, out folderVersion));
+        else if (context.Packaged is not null && package is not null)
+            checks.Add(PackagedTargetCheck(prefix, label, resolved, context.Packaged, package));
+        else if (context.Expected is not null)
+            checks.Add(BaselineTargetCheck(prefix, label, action, clsid, resolved, context.Expected));
+        else if (context.Trusted is null && context.TaskPath.StartsWith(@"\Microsoft\Windows\", StringComparison.OrdinalIgnoreCase) && resolved.Path is not null)
             checks.Add(WindowsLocationCheck(prefix, label, resolved.Path));
 
+        // Trusted versioned and packaged definitions are accepted only with complete evidence.
+        var strict = context.Versioned is not null || context.Packaged is not null;
+        IReadOnlyList<string>? expectedPublishers = context.Versioned?.Publishers
+            ?? (context.Packaged is not null ? new[] { context.Packaged.Publisher } : context.Trusted is not null ? new[] { context.Trusted.Publisher } : null);
+
         FileEvidence? file = null;
+        PathSecurityEvidence? security = null;
         switch (resolved.Kind)
         {
             case PathResolution.Invalid:
@@ -212,7 +258,27 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
                     var signature = file.Signature ?? new SignatureEvidence(SignatureState.Unknown, SignatureKind.None, Problem: "not checked");
                     checks.Add(FileChecks.SignatureCheck(prefix, label, signature));
                     if (signature.State == SignatureState.Valid)
-                        checks.Add(FileChecks.PublisherCheck(prefix, label, signature, trusted?.Publisher, _familiarPublishers));
+                        checks.Add(expectedPublishers is not null && strict
+                            ? FileChecks.ExpectedPublisherCheck(prefix, label, signature, expectedPublishers)
+                            : FileChecks.PublisherCheck(prefix, label, signature, context.Trusted?.Publisher, _familiarPublishers));
+                    else if (strict)
+                        checks.Add(new(prefix + "publisher", $"Publisher {label}", CheckStatus.Unknown,
+                            "Without a valid signature the publisher cannot be confirmed, so the trusted definition does not apply."));
+                    if (folderVersion is not null && context.Versioned is not null)
+                        checks.Add(FileChecks.IdentityCheck(prefix, label, file, context.Versioned.Program, folderVersion));
+                }
+                if (file.Exists)
+                {
+                    if (_pathSecurity is not null)
+                    {
+                        security = FileChecks.InspectSecurity(_pathSecurity, resolved.Path!);
+                        checks.Add(FileChecks.FolderSecurityCheck(prefix, label, security, context.Privileged, runAs.Count == 1 ? runAs : null));
+                    }
+                    else if (strict)
+                    {
+                        checks.Add(new(prefix + "folder", $"Folder permissions {label}", CheckStatus.Unknown,
+                            "Folder permissions could not be checked here, so the trusted definition cannot be confirmed."));
+                    }
                 }
                 break;
         }
@@ -226,10 +292,11 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
                 $"Arguments: {(string.IsNullOrEmpty(action.Arguments) ? "(none)" : action.Arguments)}"));
         }
 
-        return new(index, action.Kind, action.Describe(), clsid, location, rawTarget, resolved.Path, file, notes);
+        return new(index, action.Kind, action.Describe(), clsid, location, rawTarget, resolved.Path, file, notes, security, package?.PackageFullName);
     }
 
-    private VerificationCheck LoggedChangeCheck(PersistenceObservation observation, IReadOnlyList<FieldChange> changes)
+    private VerificationCheck LoggedChangeCheck(PersistenceObservation observation, IReadOnlyList<FieldChange> changes,
+        IReadOnlyList<VersionedMove>? moves, TrustedVersionedTask? versioned)
     {
         const string id = "logged-change";
         const string title = "Change in the alert";
@@ -239,6 +306,30 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
             return new(id, title, CheckStatus.Pass, "No field differs between the logged definitions.");
 
         var targets = changes.Where(TaskComparison.IsTargetChange).ToArray();
+        if (targets.Length > 0 && moves is not null)
+        {
+            // Only the version folder of the same program changed; arguments, account, privileges,
+            // enabled state and triggers are identical (VersionedUpdate returns null otherwise).
+            var described = string.Join("; ", moves.Select(m => m.Describe()));
+            var backwards = moves.Where(m => m.Direction != VersionDirection.Upgrade).ToArray();
+            if (backwards.Length > 0)
+                return new(id, title, CheckStatus.Fail,
+                    $"The alert moved the task's program to an older or same-numbered version folder: {string.Join("; ", backwards.Select(m => $"{m.From} → {m.To}"))}. " +
+                    "Updates install newer versions; rolling a program back can bring back weaknesses its updates fixed, and is used to weaken security software.");
+            var unprotected = moves.Where(m => ServiceAnalysis.Classify(new ResolvedPath(PathResolution.Resolved, m.AfterPath, ""), _paths)
+                != ServiceLocation.Protected).ToArray();
+            if (unprotected.Length > 0)
+                return new(id, title, CheckStatus.Fail,
+                    $"The alert changed what the task runs, to a new version folder outside the Windows and Program Files folders: " +
+                    $"{string.Join("; ", unprotected.Select(m => m.AfterPath))}. Anyone who can write there can choose what this task runs.");
+            if (versioned is not null)
+                return new(id, title, CheckStatus.Pass,
+                    $"Only the version folder changed, to a newer version of {versioned.Component}: {described}. " +
+                    "Arguments, account, privileges, enabled state and triggers are unchanged. The checks below verify the new folder and file.");
+            return new(id, title, CheckStatus.Warning,
+                $"Only the version folder of the same program changed, to a newer version: {described}. Arguments, account, privileges, " +
+                "enabled state and triggers are unchanged. This task is not a trusted versioned component, so the new program needs review.");
+        }
         if (targets.Length > 0)
             return new(id, title, CheckStatus.Fail, "The alert changed what the task runs: " + Describe(targets) + OtherChanges(changes, targets));
         var gains = changes.Where(c => TaskComparison.IsPrivilegeGain(c, _accounts)).ToArray();
@@ -313,6 +404,207 @@ public sealed class ScheduledTaskVerifier : IEntryVerifier
                 "That earlier recording was an inventory, not a safety verdict.");
         return new(id, title, CheckStatus.Warning,
             "Not in the trusted baseline and not recorded before in this form, so there is no known configuration to compare with.");
+    }
+
+    /// <summary>
+    /// A trusted versioned component: one Exec action running its program with
+    /// known arguments, as the expected account with the expected privileges.
+    /// Arguments Windows is not known to use need review; they are not failed,
+    /// because a change to them is already judged by the logged-change check.
+    /// </summary>
+    private VerificationCheck VersionedConfigurationCheck(TaskFacts current, TrustedVersionedTask versioned)
+    {
+        const string id = "known-configuration";
+        const string title = "Known configuration";
+        var problems = new List<(CheckStatus Status, string Text)>();
+        if (current.Actions.Count != 1)
+            problems.Add((CheckStatus.Fail, $"expected one action, found {current.Actions.Count}"));
+        else if (current.Actions[0].Kind != TaskActionKinds.Exec)
+            problems.Add((CheckStatus.Fail, $"action 1 is {current.Actions[0].Kind}, expected Exec"));
+        else
+        {
+            var action = current.Actions[0];
+            if (!versioned.Arguments.Any(a => string.Equals(a, action.Arguments?.Trim(), StringComparison.OrdinalIgnoreCase)))
+                problems.Add((CheckStatus.Warning, $"its arguments \"{action.Arguments}\" are not ones Windows is known to use ({string.Join(" | ", versioned.Arguments)})"));
+            if (!string.IsNullOrEmpty(action.WorkingDirectory))
+                problems.Add((CheckStatus.Warning, $"it sets a working folder ({action.WorkingDirectory}), which Windows does not"));
+        }
+        var user = Accounts.Normalize(current.UserId ?? current.GroupId, _accounts);
+        if (user is null)
+            problems.Add((CheckStatus.Unknown, $"its account \"{current.UserId ?? current.GroupId}\" could not be resolved"));
+        else if (!string.Equals(user, versioned.PrincipalSid, StringComparison.OrdinalIgnoreCase))
+            problems.Add((CheckStatus.Fail, $"it runs as {Accounts.Describe(user)}, expected {Accounts.Describe(versioned.PrincipalSid)}"));
+        if (!string.Equals(current.RunLevel, versioned.RunLevel, StringComparison.OrdinalIgnoreCase))
+            problems.Add((CheckStatus.Warning, $"its run level is {current.RunLevel ?? "(not set)"}, expected {versioned.RunLevel}"));
+        if (problems.Count == 0)
+            return new(id, title, CheckStatus.Pass,
+                $"A trusted versioned Windows component ({versioned.Component}; {versioned.Reference}). One action running {versioned.Program} " +
+                $"with known arguments as {Accounts.Describe(versioned.PrincipalSid)}.");
+        var worst = problems.MaxBy(p => ComResolver.Rank(p.Status)).Status;
+        return new(id, title, worst, $"Differs from the trusted definition of {versioned.Component}: {string.Join("; ", problems.Select(p => p.Text))}.");
+    }
+
+    /// <summary>
+    /// The program sits directly in a version folder under the component's root
+    /// (<c>Root\&lt;version&gt;\Program</c>), spelled without anything the
+    /// resolver had to rewrite. Anything else fails: the trusted definition
+    /// names exactly one place.
+    /// </summary>
+    private VerificationCheck VersionedTargetCheck(string prefix, string label, TaskAction action, string rawTarget, ResolvedPath resolved,
+        TrustedVersionedTask versioned, out FolderVersion? version)
+    {
+        version = null;
+        var id = prefix + "baseline";
+        var title = $"Expected file {label}";
+        var root = WindowsPath.Resolve(versioned.VersionRoot, _paths, null, _ => false);
+        if (root is not { Kind: PathResolution.Resolved, Path: not null })
+            return new(id, title, CheckStatus.Unknown, $"{versioned.VersionRoot} could not be resolved on this machine, so the program's folder could not be checked.");
+        // Anything inside the version root that is not root\<version>\program, and anything outside the Windows and
+        // Program Files folders, fails. A program in another protected folder (an in-box copy that a platform update
+        // has not replaced yet, for example) is not covered by the versioned definition, so it needs review.
+        VerificationCheck OutsideVersionFolders(string detail) =>
+            resolved.Path is not null && !WindowsPath.IsUnder(resolved.Path, root.Path!)
+            && resolved.Kind == PathResolution.Resolved && ServiceAnalysis.Classify(resolved, _paths) == ServiceLocation.Protected
+            && VersionedPaths.Strict(rawTarget, _paths) is { } plain && WindowsPath.SamePath(plain, resolved.Path)
+                ? new(id, title, CheckStatus.Warning, detail + " It is in a protected folder, but the trusted versioned definition does not cover it.")
+                : new(id, title, CheckStatus.Fail, detail);
+        if (action.Kind != TaskActionKinds.Exec || resolved.Kind != PathResolution.Resolved || VersionedPaths.Strict(rawTarget, _paths) is not { } strict
+            || !WindowsPath.SamePath(strict, resolved.Path))
+            return OutsideVersionFolders($"The task runs {rawTarget}, which is not a plain path to {versioned.Program} in a version folder of {root.Path}.");
+        var found = VersionedPaths.VersionUnder(resolved.Path, root.Path, out var fileName);
+        if (found is null || !string.Equals(fileName, versioned.Program, StringComparison.OrdinalIgnoreCase))
+            return OutsideVersionFolders($"The task runs {resolved.Path}, but the trusted definition expects {root.Path}\\<version>\\{versioned.Program}.");
+        version = found;
+        return new(id, title, CheckStatus.Pass, $"Runs {versioned.Program} from the version folder {found} of {root.Path}, as the trusted definition expects.");
+    }
+
+    /// <summary>
+    /// The component's own services run from the same version folder as the
+    /// task. A real platform update moves them together; a task pointed at a
+    /// different version than the services is not what the updater does.
+    /// The services' current configuration is read, not taken from alerts.
+    /// </summary>
+    private VerificationCheck ComponentCheck(TrustedVersionedTask versioned, string? taskProgram)
+    {
+        const string id = "component";
+        const string title = "Component services";
+        var root = WindowsPath.Resolve(versioned.VersionRoot, _paths, null, _ => false);
+        var taskVersion = root.Path is null ? null : VersionedPaths.VersionUnder(taskProgram, root.Path, out _);
+        if (taskVersion is null)
+            return new(id, title, CheckStatus.Unknown, "The task's program is not in a version folder, so it could not be matched with the component's services.");
+        if (_services is null)
+            return new(id, title, CheckStatus.Unknown, $"The services of {versioned.Component} could not be read here, so the update is not corroborated.");
+        var findings = new List<(CheckStatus Status, string Text)>();
+        var matched = new List<string>();
+        foreach (var anchor in versioned.AnchorServices)
+        {
+            ServiceReadResult read;
+            try { read = _services.Read(anchor.Name); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                read = new(ServiceReadStatus.Error, Error: ex.Message);
+            }
+            switch (read.Status)
+            {
+                case ServiceReadStatus.NotFound:
+                    if (anchor.Required) findings.Add((CheckStatus.Warning, $"{anchor.Name} is not installed, so nothing corroborates the update"));
+                    continue;
+                case ServiceReadStatus.AccessDenied or ServiceReadStatus.Error:
+                    findings.Add((CheckStatus.Unknown, $"{anchor.Name} could not be read: {read.Error ?? "access denied"}"));
+                    continue;
+            }
+            var (program, _) = ServiceAnalysis.SplitCommand(read.Definition!.ImagePath);
+            var strict = VersionedPaths.Strict(program, _paths);
+            var serviceVersion = VersionedPaths.VersionUnder(strict, root.Path!, out var serviceFile);
+            if (serviceVersion is null || !string.Equals(serviceFile, anchor.Program, StringComparison.OrdinalIgnoreCase))
+                findings.Add((CheckStatus.Warning, $"{anchor.Name} runs {program}, not {anchor.Program} from a version folder of {root.Path}"));
+            else if (serviceVersion.CompareTo(taskVersion) != 0)
+                findings.Add((CheckStatus.Warning, $"{anchor.Name} runs version {serviceVersion}, but the task runs version {taskVersion}"));
+            else
+                matched.Add($"{anchor.Name} ({anchor.Program})");
+        }
+        if (findings.Count == 0 && matched.Count > 0)
+            return new(id, title, CheckStatus.Pass,
+                $"{string.Join(" and ", matched)} run from the same version folder, {taskVersion}, so the services and the task were updated together.");
+        if (findings.Count == 0)
+            return new(id, title, CheckStatus.Warning, $"None of the services of {versioned.Component} is installed, so nothing corroborates the update.");
+        var worst = findings.MaxBy(f => ComResolver.Rank(f.Status)).Status;
+        return new(id, title, worst, string.Join("; ", findings.Select(f => f.Text)) + ".");
+    }
+
+    /// <summary>
+    /// A per-user packaged-COM task: one COM handler from the definition's set,
+    /// running as the user whose folder it is in, with limited rights.
+    /// </summary>
+    private VerificationCheck PackagedConfigurationCheck(TaskFacts current, TrustedPackagedComTask packaged, string folderSid)
+    {
+        const string id = "known-configuration";
+        const string title = "Known configuration";
+        var problems = new List<(CheckStatus Status, string Text)>();
+        if (current.Actions.Count != 1)
+            problems.Add((CheckStatus.Fail, $"expected one action, found {current.Actions.Count}"));
+        else if (current.Actions[0].Kind != TaskActionKinds.ComHandler)
+            problems.Add((CheckStatus.Fail, $"action 1 is {current.Actions[0].Kind}, expected a COM handler"));
+        else if (!WindowsPath.TryNormalizeClsid(current.Actions[0].ClassId, out var clsid)
+            || !packaged.ClassIds.Contains(clsid, StringComparer.OrdinalIgnoreCase))
+            problems.Add((CheckStatus.Warning, $"its handler {current.Actions[0].ClassId} is not one of the classes this Windows feature uses"));
+        var user = Accounts.Normalize(current.UserId, _accounts);
+        if (user is null)
+            problems.Add((CheckStatus.Unknown, $"its account \"{current.UserId}\" could not be resolved, so it could not be matched with the folder's user {folderSid}"));
+        else if (!string.Equals(user, folderSid, StringComparison.OrdinalIgnoreCase))
+            problems.Add((CheckStatus.Fail, $"it runs as {Accounts.Describe(user)}, but sits in the folder of {folderSid}"));
+        if (!string.IsNullOrEmpty(current.GroupId))
+            problems.Add((CheckStatus.Warning, $"it also names the group {current.GroupId}"));
+        if (!string.Equals(current.RunLevel, "Limited", StringComparison.OrdinalIgnoreCase))
+            problems.Add((CheckStatus.Fail, $"it runs with {current.RunLevel ?? "(unknown)"} privileges; these tasks run with limited rights"));
+        if (problems.Count == 0)
+            return new(id, title, CheckStatus.Pass,
+                $"Matches the trusted definition of a Windows feature task ({packaged.Reference}): one COM handler from its known classes, " +
+                "running as the folder's own user with limited rights. The checks below verify the handler's package, file and signature.");
+        var worst = problems.MaxBy(p => ComResolver.Rank(p.Status)).Status;
+        return new(id, title, worst, "Differs from the trusted definition of this Windows feature: " + string.Join("; ", problems.Select(p => p.Text)) + ".");
+    }
+
+    /// <summary>The class must be registered by the expected in-box package and nothing else.</summary>
+    private static VerificationCheck PackageCheck(string prefix, string label, TrustedPackagedComTask packaged, ComResolution com)
+    {
+        var id = prefix + "package";
+        var title = $"Handler package {label}";
+        if (com.Package is null)
+            return new(id, title, com.Status == CheckStatus.Pass ? CheckStatus.Fail : CheckStatus.Unknown, com.Status == CheckStatus.Pass
+                ? $"The class is registered under CLSID ({com.Effective?.Location}), not by {packaged.PackageFamilyName}. Windows registers this feature's handlers through its package."
+                : $"The class's registration by {packaged.PackageFamilyName} could not be confirmed (see COM registration).");
+        return packaged.IsExpectedPackage(com.Package.PackageFullName)
+            ? new(id, title, CheckStatus.Pass, $"Registered by {com.Package.PackageFullName}, Windows' in-box package {packaged.PackageFamilyName}.")
+            : new(id, title, CheckStatus.Fail, $"Registered by {com.Package.PackageFullName}, not by Windows' in-box package {packaged.PackageFamilyName}.");
+    }
+
+    /// <summary>
+    /// The handler is the package's own server, in the package's folder under
+    /// the Windows SystemApps folder, which only Windows servicing writes.
+    /// </summary>
+    private VerificationCheck PackagedTargetCheck(string prefix, string label, ResolvedPath resolved, TrustedPackagedComTask packaged,
+        PackagedComRegistration package)
+    {
+        var id = prefix + "baseline";
+        var title = $"Expected file {label}";
+        var expectedFolder = _paths.SystemRoot.TrimEnd('\\') + @"\SystemApps\" + packaged.PackageFamilyName;
+        var expectedFile = expectedFolder + "\\" + packaged.Server;
+        if (package.InstallLocation is null || !WindowsPath.SamePath(package.InstallLocation.Trim(), expectedFolder))
+            return new(id, title, CheckStatus.Fail,
+                $"Package {package.PackageFullName} is installed in {package.InstallLocation ?? "(unknown)"}, but Windows installs {packaged.PackageFamilyName} in {expectedFolder}.");
+        if (resolved.Kind != PathResolution.Resolved || !WindowsPath.SamePath(resolved.Path, expectedFile))
+            return new(id, title, CheckStatus.Warning,
+                $"The package serves the class with {resolved.Path ?? package.Server}, not {expectedFile}, the server this feature is known to use.");
+        return new(id, title, CheckStatus.Pass, $"Served by {expectedFile}, inside the package's folder in SystemApps.");
+    }
+
+    /// <summary>SYSTEM, Administrators, or highest privileges: someone who can replace what it runs gains those rights.</summary>
+    private bool RunsPrivileged(TaskFacts task)
+    {
+        if (string.Equals(task.RunLevel, "Highest", StringComparison.OrdinalIgnoreCase)) return true;
+        var account = Accounts.Normalize(task.UserId ?? task.GroupId, _accounts);
+        return account is null || account is Accounts.LocalSystem or Accounts.Administrators;
     }
 
     private VerificationCheck BaselineTargetCheck(string prefix, string label, TaskAction action, string? clsid, ResolvedPath resolved, TrustedAction expected)

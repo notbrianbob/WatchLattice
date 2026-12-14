@@ -11,6 +11,57 @@ notes, followed by GitHub's generated list of pull requests. See
 
 ## [Unreleased]
 
+### Fixed
+
+- **Defender platform updates no longer raise critical alerts.** When
+  Defender moved from platform 4.18.26100.4-0 to 4.18.26110.10-0, its four
+  scheduled tasks were reported as *Suspicious* because their program's
+  version folder changed. The four Defender tasks are now trusted versioned
+  components: an update passes only when nothing but the version folder
+  changed, to a newer version, and the new file has the expected signer
+  (*Microsoft Windows Publisher*), matching file name and version, protected
+  folders with no links, and `WinDefend` runs from the same folder. Anything
+  less complete needs review; anything contradicting it is still Critical.
+  See [trusted versioned components](src/WatchLattice.Persistence/README.md#trusted-versioned-components).
+- **Windows SoftLanding tasks are recognized.** Their COM handlers are
+  registered through Packaged COM, which verification now reads, so they are
+  no longer *not registered*. A new SoftLanding task matching its trusted
+  definition is Info, and passes only with the right package, folder,
+  signer and account.
+- **Tailscale's MagicDNS entries in the hosts file are Info** when the block
+  is well-formed, every entry is a `*.ts.net` name of one tailnet in
+  Tailscale's address ranges, and Tailscale's signed service is installed.
+  Any other entry keeps its usual severity.
+
+### Security
+
+- **Folder permissions and links are checked.** Verification of tasks and
+  services reads who can change the target file and the folders above it,
+  and fails when other accounts can write a privileged entry's file or a
+  link (junction, symlink) is on the path.
+- **Version rollbacks are no longer routine.** A service or task moving to
+  an older version folder raises a warning and fails verification. Before,
+  a service downgrade was graded *updated in place*.
+
+### Added
+
+- **Related alerts share one row.** The alerts of one update (services,
+  tasks and their verifications) carry a correlation key and are grouped
+  together; the row shows the most severe, and every alert is kept.
+- **Alert exports carry the full evidence**: the complete logged
+  definitions, every verification check, targets with hashes, signers and
+  folder permissions, the current definition, correlation and related alert
+  IDs. Every persistence alert's evidence is now stored, verified or not.
+- **Alert archive.** Every alert is also kept in daily files for 180 days
+  (128 MB cap), and `--export-alerts` gains `--archive` and filters
+  (`--since`, `--until`, `--module`, `--code`, `--severity`, `--resource`,
+  `--correlation`, `--text`, `--alert-id`).
+
+### Changed
+
+- The alert feed keeps 500 alerts (was 200), and verification findings 400
+  alerts (was 100) with up to 64 KB of evidence each.
+
 ## [0.11.0] - 2026-11-27
 
 ### Security

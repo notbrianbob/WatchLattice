@@ -4,8 +4,15 @@ public enum AlertSeverity { Info, Warning, Critical }
 public enum ModuleRunState { Disabled, Starting, Running, Restarting, Finished, Failed, Stopped }
 
 /// <summary>A display-only alert. Resource and Message must never be executed as commands.</summary>
+/// <param name="Correlation">
+/// Set when the alert is one observation of a larger event that other alerts
+/// share, such as every service and task a product update moved to the same
+/// new version folder. Alerts are still raised, stored and logged one by one;
+/// the key only lets views show them together. Built by the hub from what it
+/// observed, never taken from an entry's own text.
+/// </param>
 public sealed record ProtectionAlert(Guid Id, DateTimeOffset At, string Module, string Code,
-    AlertSeverity Severity, string Title, string Message, string? Resource = null);
+    AlertSeverity Severity, string Title, string Message, string? Resource = null, string? Correlation = null);
 
 public sealed record ModuleStatus(string Id, ModuleRunState State, DateTimeOffset UpdatedAt);
 
@@ -85,6 +92,25 @@ public interface IAlertPublisher
     void Publish(string module, string code, AlertSeverity severity, string title, string message, string? resource = null);
 }
 
+/// <summary>A publisher that can also record which larger event an alert belongs to (see <see cref="ProtectionAlert.Correlation"/>).</summary>
+public interface ICorrelatedAlertPublisher : IAlertPublisher
+{
+    void Publish(string module, string code, AlertSeverity severity, string title, string message, string? resource, string? correlation);
+}
+
+public static class AlertPublisherExtensions
+{
+    /// <summary>Publishes with a correlation key when the publisher supports one, and as a plain alert otherwise.</summary>
+    public static void PublishCorrelated(this IAlertPublisher publisher, string module, string code, AlertSeverity severity, string title,
+        string message, string? resource, string? correlation)
+    {
+        if (correlation is not null && publisher is ICorrelatedAlertPublisher correlated)
+            correlated.Publish(module, code, severity, title, message, resource, correlation);
+        else
+            publisher.Publish(module, code, severity, title, message, resource);
+    }
+}
+
 /// <summary>
 /// Receives each new alert once, after burst de-duplication. Restored history is
 /// not replayed. Called on the publisher's thread, so it must return quickly and
@@ -99,7 +125,8 @@ public sealed class AlertDeliveryOptions
 {
     public bool Enabled { get; set; } = true;
     public string? FeedPath { get; set; }
-    public int HistoryLimit { get; set; } = 200;
+    /// <summary>Alerts kept in the shared feed the tray shows (at most 1,000). Older alerts stay in the archive and the Event Log.</summary>
+    public int HistoryLimit { get; set; } = 500;
 
     public string ResolveFeedPath() => Path.GetFullPath(Environment.ExpandEnvironmentVariables(
         string.IsNullOrWhiteSpace(FeedPath) ? DefaultFeedPath : FeedPath));

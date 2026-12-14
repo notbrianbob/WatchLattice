@@ -96,16 +96,18 @@ public sealed class PersistenceAuditor
                         continue;
                     }
                     // Hand over the complete before/after first; the alert message only carries excerpts.
-                    var verified = difference.Kind != PersistenceChangeKind.Removed
-                        && _evidence?.Stage(resource, new PersistenceObservation(source.Id, difference.Id, difference.Kind,
-                            difference.Before, difference.After, DateTimeOffset.UtcNow)) == true;
+                    // Every entry alert's evidence is kept (removals too); only added or changed entries are verified.
+                    var verified = _evidence?.Stage(resource, new PersistenceObservation(source.Id, difference.Id, difference.Kind,
+                            difference.Before, difference.After, DateTimeOffset.UtcNow)) == true
+                        && difference.Kind != PersistenceChangeKind.Removed;
+                    var correlation = ChangeCorrelation.KeyFor(source.Id, difference.Kind, difference.Before, difference.After, _paths);
                     var (severity, qualifier, note) = Grade(source.Id, difference, verified);
                     var message = $"{Excerpt(resource, 350)}\nPrevious: {Excerpt(difference.Before, 700)}\nCurrent: {Excerpt(difference.After, 700)}"
                         + (note is null ? "" : "\n" + note);
                     // The fingerprint is always the last line, after any text taken from the entry, so the dashboard can approve it.
                     if (difference.After is not null) message = Fit(message, "\n" + BaselineApprovals.FingerprintLine(difference.After));
                     Emit("ENTRY_" + difference.Kind.ToString().ToUpperInvariant(), severity,
-                        $"Autostart entry {difference.Kind.ToString().ToLowerInvariant()}" + qualifier, message, resource);
+                        $"Autostart entry {difference.Kind.ToString().ToLowerInvariant()}" + qualifier, message, resource, correlation);
                 }
             }
             _baseline.Sources[source.Id] = source.Entries.ToList();
@@ -166,9 +168,9 @@ public sealed class PersistenceAuditor
         if (_problems.Remove(source)) Emit("SOURCE_RECOVERED", AlertSeverity.Info, "Persistence coverage recovered", source + " is readable again.", source);
     }
 
-    private void Emit(string code, AlertSeverity severity, string title, string message, string resource)
+    private void Emit(string code, AlertSeverity severity, string title, string message, string resource, string? correlation = null)
     {
-        _alerts?.Publish("Persistence", code, severity, title, message, resource);
+        _alerts?.PublishCorrelated("Persistence", code, severity, title, message, resource, correlation);
         _logger.Log(severity >= AlertSeverity.Warning ? LogLevel.Warning : LogLevel.Information,
             "Persistence {Code}: {Message}", code, message);
     }
@@ -177,10 +179,12 @@ public sealed class PersistenceAuditor
     /// How serious an entry alert is, from what changed. Removals are
     /// informational. New or changed WMI subscriptions, and services that run
     /// from a user-writable folder, are critical: legitimate software rarely
-    /// does either. Routine changes (a task's trigger timing, a service's
-    /// program moving to a new version folder inside a protected folder) are
-    /// informational, but only when verification follows, so an entry that
-    /// fails its checks still raises a warning or critical alert.
+    /// does either. Routine changes (a task's trigger timing, a service's or
+    /// task's program moving to a newer version folder inside a protected
+    /// folder with nothing else changed, a Windows feature task with a trusted
+    /// definition being re-created) are informational, but only when
+    /// verification follows, so an entry that fails its checks still raises a
+    /// warning or critical alert. A move to an older version folder is never routine.
     /// </summary>
     private (AlertSeverity Severity, string Qualifier, string? Note) Grade(string sourceId, PersistenceChange difference, bool verified)
     {
@@ -203,12 +207,48 @@ public sealed class PersistenceAuditor
                     "The verification alert that follows reports anything that needs attention.");
             return (AlertSeverity.Warning, "", null);
         }
-        if (verified && difference.Kind == PersistenceChangeKind.Changed
-            && sourceId.StartsWith(ScheduledTaskVerifier.SourcePrefix, StringComparison.OrdinalIgnoreCase)
+        var isTask = sourceId.StartsWith(ScheduledTaskVerifier.SourcePrefix, StringComparison.OrdinalIgnoreCase);
+        if (verified && difference.Kind == PersistenceChangeKind.Changed && isTask
             && TaskComparison.IsTimingOnlyChange(difference.Before, difference.After))
             return (AlertSeverity.Info, ": schedule timing only",
                 "Only when the task runs changed, so this is informational. The verification alert that follows reports anything that needs attention.");
+        if (isTask && difference.Kind == PersistenceChangeKind.Changed
+            && TaskComparison.VersionedUpdate(difference.Before, difference.After, _paths) is { } moves)
+        {
+            if (moves.Any(m => m.Direction != VersionDirection.Upgrade))
+                return (AlertSeverity.Warning, ": program moved to an older version",
+                    "The task's program moved back to an older (or same-numbered) version folder. Updates install newer versions; " +
+                    "a rollback can bring back weaknesses updates fixed. The verification alert that follows has the details.");
+            if (verified && moves.All(m => ServiceAnalysis.Classify(new ResolvedPath(PathResolution.Resolved, m.AfterPath, ""), _paths) == ServiceLocation.Protected))
+                return (AlertSeverity.Info, ": program updated in place",
+                    "Only the version folder of the same program changed, inside protected folders, as updaters do when they install a new version: " +
+                    string.Join("; ", moves.Select(m => $"{m.From} → {m.To}")) + ". The verification alert that follows reports anything that needs attention.");
+        }
+        if (verified && isTask && difference.Kind == PersistenceChangeKind.Added && IsTrustedPackagedTaskShape(difference.Id, difference.After))
+            return (AlertSeverity.Info, ": Windows feature task",
+                "Windows creates and removes these per-user tasks itself; this one has the shape of a trusted definition. " +
+                "The verification alert that follows checks its handler's package, file, signature and folder, and reports anything that needs attention.");
         return (AlertSeverity.Warning, "", null);
+    }
+
+    /// <summary>
+    /// The logged definition fits a trusted packaged-COM task definition: the
+    /// right folder, a single COM handler from its known classes, limited
+    /// rights. Only grades the alert; verification decides the outcome.
+    /// </summary>
+    private static bool IsTrustedPackagedTaskShape(string taskPath, string? projection)
+    {
+        var trusted = TrustedBaseline.FindPackagedCom(taskPath);
+        if (trusted is null || projection is null) return false;
+        try
+        {
+            var facts = TaskFacts.FromProjection(projection);
+            return facts.Actions.Count == 1 && facts.Actions[0].Kind == TaskActionKinds.ComHandler
+                && WindowsPath.TryNormalizeClsid(facts.Actions[0].ClassId, out var clsid)
+                && trusted.ClassIds.Contains(clsid, StringComparer.OrdinalIgnoreCase)
+                && string.Equals(facts.RunLevel, "Limited", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(facts.GroupId);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
     }
 
     /// <summary>The approvals in the settings; lines that are not an approval are logged and ignored.</summary>

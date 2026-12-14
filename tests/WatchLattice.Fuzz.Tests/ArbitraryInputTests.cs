@@ -318,6 +318,22 @@ public class ArbitraryInputTests
     }
 
     /// <summary>Runs a reader that may refuse its input with one of two exceptions and nothing else.</summary>
+    [Fact]
+    public void TailscaleBlocksArchiveLinesAndVersionFolders_AnyText_AreReadWithoutThrowing()
+    {
+        var inputs = Arbitrary.TextOf(TailscaleHosts.Header, TailscaleHosts.Footer, "100.64.0.1", "fd7a:115c:a1e0::1", "a", "a.t.ts.net", "{", "}",
+            "\"id\":", "\"severity\":", "4.18.1-0", @"C:\ProgramData\", "\\", "..", "\n", " ");
+        Arbitrary.Check(nameof(TailscaleBlocksArchiveLinesAndVersionFolders_AnyText_AreReadWithoutThrowing), 2000, inputs, text =>
+        {
+            if (TailscaleHosts.Parse(text) is { WellFormed: true } section)
+                Assert.All(section.Entries.Values.SelectMany(a => a), a => Assert.True(TailscaleHosts.InTailscaleRange(System.Net.IPAddress.Parse(a))));
+            if (AlertArchive.Parse(text) is { } alert) Assert.NotEqual(Guid.Empty, alert.Id);
+            FolderVersion.TryParse(text, out _);
+            VersionedPaths.Analyze(text, text + @"\x", Paths);
+            VersionedPaths.Analyze(@"C:\A\1.0\x.exe", text, Paths);
+        });
+    }
+
     private static void Refusable<TFirst, TSecond>(Action read) where TFirst : Exception where TSecond : Exception
     {
         try

@@ -48,6 +48,17 @@ public sealed class HostsProxyWatchdogOptions
     /// <summary>Host names (wildcards * and ?) whose hosts entries never raise an alert, for entries you added on purpose.</summary>
     public string[] IgnoredHosts { get; set; } = Array.Empty<string>();
 
+    /// <summary>
+    /// Recognize the MagicDNS entries Tailscale writes into its own block of the
+    /// hosts file, and report changes made only there as Info, when the block is
+    /// well-formed and Tailscale's signed service is installed in its protected
+    /// folder. Any other entry, and any doubt, is reported as before.
+    /// </summary>
+    public bool RecognizeTailscale { get; set; } = true;
+
+    /// <summary>Signer common names or organizations accepted for Tailscale's service program.</summary>
+    public string[] TailscalePublishers { get; set; } = { "Tailscale Inc." };
+
     /// <summary>At most this many individual changes are listed in one alert; the rest are counted.</summary>
     public int MaxChangesPerAlert { get; set; } = 20;
 

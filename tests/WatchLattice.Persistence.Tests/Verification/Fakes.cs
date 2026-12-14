@@ -64,3 +64,38 @@ internal sealed class FakeFiles : IFileInspector
         return Task.FromResult(Files.TryGetValue(path, out var file) ? file : new FileEvidence(path, false));
     }
 }
+
+internal sealed class FakePathSecurity : IPathSecurityInspector
+{
+    public Dictionary<string, PathSecurityEvidence> Paths { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public Func<string, PathSecurityEvidence>? Override { get; set; }
+    public List<string> Inspected { get; } = new();
+
+    public static PathSecurityEvidence Protected(string path) =>
+        new(path, PathSecurityState.Protected, Array.Empty<string>(), Array.Empty<string>(), new[] { path });
+
+    public PathSecurityEvidence Inspect(string filePath)
+    {
+        Inspected.Add(filePath);
+        if (Override is not null) return Override(filePath);
+        return Paths.TryGetValue(filePath, out var found) ? found : Protected(filePath);
+    }
+}
+
+internal sealed class FakePackagedCom : IPackagedComRegistry
+{
+    public Dictionary<string, List<PackagedComRegistration>> Classes { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<string> Reads { get; } = new();
+
+    public void Add(PackagedComRegistration registration)
+    {
+        if (!Classes.TryGetValue(registration.Clsid, out var list)) Classes[registration.Clsid] = list = new();
+        list.Add(registration);
+    }
+
+    public IReadOnlyList<PackagedComRegistration> Read(string clsid)
+    {
+        Reads.Add(clsid);
+        return Classes.TryGetValue(clsid, out var list) ? list : Array.Empty<PackagedComRegistration>();
+    }
+}

@@ -115,7 +115,7 @@ section describes scheduled tasks.
 |---|---|---|
 | **Checks passed** | `VERIFY_PASSED` (Info) | Known configuration, expected file, valid signature, no unexpected changes. |
 | **Needs review** | `VERIFY_NEEDS_REVIEW` (Warning) | An unknown handler, an unfamiliar or missing signature, a missing file, or a check that could not be completed. |
-| **Suspicious** | `VERIFY_SUSPICIOUS` (Critical) | The program or COM class was changed, the task gained highest privileges or now runs as SYSTEM or Administrators, a per-user COM registration overrides the machine one, a signature is invalid, or the task differs from the trusted baseline. |
+| **Suspicious** | `VERIFY_SUSPICIOUS` (Critical) | The program or COM class was changed (other than a recognized move to a newer version folder), a program moved to an older version, the task gained highest privileges or now runs as SYSTEM or Administrators, a per-user COM registration overrides the machine or packaged one, a signature is invalid, the signer or package is not the expected one, other accounts can change a privileged entry's file or folders, the path goes through a link, or the task differs from the trusted baseline. |
 
 ### How alerts are graded
 
@@ -129,11 +129,14 @@ raises `ENTRY_CHANGED`, is stored with its evidence, and is verified.
 | A new task, Run value, Startup file or service | `ENTRY_ADDED` (Warning) | Tasks and services: the outcome, as above |
 | A new or changed WMI event subscription (filter, consumer or binding) | `ENTRY_ADDED` / `ENTRY_CHANGED` as **Critical**, titled *WMI event subscription* | Not verified |
 | A new or changed service whose program or DLL is in a user-writable folder (a user profile, ProgramData, Public, `C:\Windows\Temp`) | `ENTRY_ADDED` / `ENTRY_CHANGED` as **Critical**, titled *service runs from a user-writable folder* | `VERIFY_SUSPICIOUS` (Critical) |
-| Only the folder of a service's program or DLL, same file name, both inside Windows, Program Files or Defender's platform folder (how Defender and many updaters install new versions) | `ENTRY_CHANGED` as **Info**, titled *service updated in place* | Usually `VERIFY_PASSED` (Info); any failed check still raises Warning or Critical |
+| Only the folder of a service's program or DLL, same file name, both inside Windows, Program Files or Defender's platform folder (how Defender and many updaters install new versions), moving to a **newer** version | `ENTRY_CHANGED` as **Info**, titled *service updated in place* | Usually `VERIFY_PASSED` (Info); any failed check still raises Warning or Critical |
+| Only the version folder of a task's program, same file name, inside protected folders, moving to a **newer** version; arguments, account, privileges, enabled state and triggers unchanged | `ENTRY_CHANGED` as **Info**, titled *program updated in place* | `VERIFY_PASSED` only for a [trusted versioned component](#trusted-versioned-components) whose every check passes (the Defender platform tasks); other tasks `VERIFY_NEEDS_REVIEW` |
+| A task's or service's program moving to an **older** (or same-numbered) version folder | `ENTRY_CHANGED` (Warning), titled *program moved to an older version* for tasks | `VERIFY_SUSPICIOUS` (Critical) |
+| A new per-user Windows feature task with the shape of a [trusted packaged-COM definition](#trusted-packaged-com-tasks) (`\SoftLanding\<your SID>\…`, one known COM class, limited rights) | `ENTRY_ADDED` as **Info**, titled *Windows feature task* | `VERIFY_PASSED` only when the package, file, signature, publisher and folder all check out |
 | What a task does or what starts it: arguments, account, a re-enabled task, a trigger added or removed or changed in type, event or user | `ENTRY_CHANGED` (Warning) | `VERIFY_NEEDS_REVIEW` (Warning) or worse |
 | The program or COM class a task runs, a gain of privileges (highest privileges, SYSTEM, Administrators), an invalid signature, a mismatch with the trusted baseline | `ENTRY_CHANGED` (Warning) | `VERIFY_SUSPICIOUS` (Critical) |
 
-The timing-only and updated-in-place downgrades apply only when automatic
+The timing-only, updated-in-place and Windows-feature downgrades apply only when automatic
 verification will follow (`AutoVerifyAlerts` on, a scheduled task or
 service). With it off, or for Run keys and Startup files, which are not
 verified, those changes stay warnings. The critical grades apply either way. The
@@ -162,6 +165,73 @@ on the account) makes the result *needs review*, never *passed*.
 | Program / handler file | Exists; size, SHA-256, file version, product and company, timestamps. Links (reparse points) need review. Network paths are never opened (that would contact the host as the hub's account); device paths and alternate data streams fail. |
 | Signature, publisher | WinVerifyTrust on the file, including Windows catalog signatures (most system DLLs, such as `sppcext.dll`, are catalog-signed). Revocation uses cached data only, so a check never waits on the network. Publishers other than Microsoft need review unless listed in `FamiliarPublishers`. |
 | Host program | `cmd`, `powershell`, `rundll32`, `mshta` and similar run what their arguments say; shown with the arguments and always needs review. |
+| Folder permissions | Who can change the target file and every folder above it, read from their access control lists (owner, allow and deny entries, inherit-only entries ignored), and whether any of them is a link (junction, symlink, mount point). Only SYSTEM, Administrators, TrustedInstaller and service SIDs may write. A link anywhere on the path fails. Others able to write fails for a task that runs as SYSTEM, Administrators or with highest privileges, and needs review otherwise (a user writing their own task's program gains nothing). Unreadable permissions are *Unknown*. |
+| File identity | For trusted versioned components only: the file's version resource must name the expected program (`OriginalFilename`) and the version of the folder it sits in. A renamed Microsoft program, or a file older than its folder, fails; a file without that metadata is *Unknown*. |
+| Component services | For trusted versioned components only: the component's own services are read again now (for Defender, `WinDefend` and, when installed, `MDCoreSvc`) and must run from the same version folder. A service on another version or running something else needs review; an unreadable one is *Unknown*. |
+| Handler package | For trusted packaged-COM tasks only: the COM class must be registered by Windows' in-box package (name and publisher ID), installed in `%SystemRoot%\SystemApps\<package family>`, and served by the expected file there. |
+
+#### Trusted versioned components
+
+Some Windows components install each update into a new version folder and
+point their tasks and services at it. Defender's platform does this
+(`%ProgramData%\Microsoft\Windows Defender\Platform\4.18.26100.4-0` →
+`…\4.18.26110.10-0`), and before this was understood each update raised four
+critical alerts for the Defender tasks. `TrustedBaseline.VersionedTasks`
+describes the four Defender tasks (`Windows Defender Cache Maintenance`,
+`Cleanup`, `Scheduled Scan`, `Verification`) by stable facts only: the version
+root, the program (`MpCmdRun.exe`), the arguments Windows uses, the account
+(SYSTEM), the run level (highest), the expected signer (*Microsoft Windows
+Publisher*) and the services that move with them. No version, hash or path
+prefix is trusted.
+
+A change to one of these tasks passes only when **all** of the following hold:
+
+1. The logged change is *only* the version folder of the same program, to a
+   **newer** version. Arguments, account, privileges, enabled state and
+   triggers are unchanged. A downgrade or a differently spelled folder of
+   the same version fails.
+2. The current task has one action running `<root>\<version>\MpCmdRun.exe`,
+   spelled plainly (no `..`, trailing dots, 8.3 short names, streams,
+   variables that depend on the account, or search-order lookups), with
+   known arguments, as SYSTEM, with highest privileges.
+3. The file exists, has a valid Authenticode signature from the expected
+   signer (a Microsoft signature from another certificate fails), and its
+   version resource names `MpCmdRun.exe` and the folder's version.
+4. No one but SYSTEM, Administrators, TrustedInstaller or service SIDs can
+   change the file or any folder above it, and none of them is a link.
+5. `WinDefend` (and `MDCoreSvc` when installed) runs from the same version
+   folder now.
+
+A check that could not be completed (permissions unreadable, services
+unreadable, no version resource) leaves the outcome at *needs review*. A task
+that is not a trusted versioned component and only changed version folder
+inside protected folders gets an Info `ENTRY_CHANGED` but needs review, never
+passes on that basis. The passing `VERIFY_PASSED` alert names the update
+(*Recognized update: Microsoft Defender platform 4.18.26100.4-0 →
+4.18.26110.10-0*).
+
+#### Trusted packaged-COM tasks
+
+Windows 11 creates per-user tasks under `\SoftLanding\<user SID>\` (tips and
+notifications) and removes and re-creates them often. Their COM handlers are
+registered through Packaged COM (`HKLM\SOFTWARE\Classes\PackagedCom`) by the
+in-box package `MicrosoftWindows.Client.CBS_cw5n1h2txyewy`, not under
+`HKLM\SOFTWARE\Classes\CLSID`, so they used to be reported as *not
+registered*. Verification now also reads Packaged COM registrations for any
+COM handler that has no classic registration. A per-user registration that
+overrides a packaged class fails, as a hijack. A server path that leaves the
+package's folder fails. Two packages claiming the class, or a package whose
+install location cannot be read, need review.
+
+`TrustedBaseline.PackagedComTasks` lists the SoftLanding folder, its three
+CLSIDs, the package name and publisher ID, the server
+(`SoftLandingTask\SoftLandingTask.exe`) and the signer (*Microsoft Windows*).
+Such a task passes only when it is exactly `\SoftLanding\<user SID>\<name>`,
+has one COM handler from that list, runs as that same user with limited
+rights, the class is registered by that package installed in
+`%SystemRoot%\SystemApps`, and the file, signature, publisher and folder
+checks pass. Running as SYSTEM, as another user, or with highest privileges
+fails.
 
 The reference case is `\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask`,
 whose COM handler `{B1AEBB5D-EAD9-4476-B375-9C3ED9F32AFC}` is served by
@@ -178,10 +248,11 @@ checks:
 
 | Check | How |
 |---|---|
-| Change in the alert | The logged definitions, field by field. A different program or service DLL fails, unless only its version folder changed inside protected folders; a switch to LocalSystem fails; changed arguments, account, failure command or type need review. |
+| Change in the alert | The logged definitions, field by field. A different program or service DLL fails, unless only its version folder changed inside protected folders to a newer version; a move to an older version fails; a switch to LocalSystem fails; changed arguments, account, failure command or type need review. |
 | Current service | Read again from the registry. A removed service needs review, and so does one that no longer starts automatically. |
 | Current service vs. alert | Has it changed again since the alert? A different program or DLL fails. |
-| Location | Where the program (or `ServiceDll`) is. Windows and Program Files folders pass; a user profile, ProgramData, Public or a Windows temp folder fails; anywhere else needs review. Folder permissions are not read, so a Program Files folder with loosened permissions is not caught. |
+| Location | Where the program (or `ServiceDll`) is. Windows and Program Files folders pass; a user profile, ProgramData, Public or a Windows temp folder fails; anywhere else needs review. |
+| Folder permissions | As for scheduled tasks. Every service account holds rights a standard user does not (such as impersonation), so another account that can change a service's file or folders fails, whatever account the service uses. |
 | Program / service DLL, signature, publisher | As for scheduled tasks: hash, version, Authenticode (embedded or catalog), and Microsoft or a `FamiliarPublishers` entry. |
 | Host program | A service that runs `cmd`, `powershell` and similar needs review, with its arguments. |
 | Failure command | A program Windows runs when the service fails is shown and needs review; it is not inspected. |
@@ -195,8 +266,10 @@ with the alert (complete before/after definitions, stored once and never
 replaced) separately from each **verification run** of the current state:
 when and as which account it ran, every check with Pass, Warning, Fail or
 Unknown, the field changes, each action's resolved path, hash, version and
-signer, the current task XML, and any errors. The newest 100 alerts and 5 runs
-per alert are kept. An unreadable findings file is moved aside, not
+signer, folder permissions and links, the current task XML, and any errors. The newest 400 alerts and 5 runs
+per alert are kept, with up to 64 KB of evidence each. Every entry alert is recorded, even when it
+cannot be verified (a Run key, say), so its complete before/after definitions reach the
+[alert export](../../docs/dashboard.md#exporting-alerts). An unreadable findings file is moved aside, not
 overwritten. Verification alerts also go to the Windows Event Log (IDs
 5010–5013, see [event-log.md](../../docs/event-log.md)).
 
@@ -241,7 +314,11 @@ times out is recorded as needing review, with the error.
 `Verification/TrustedBaseline.cs` lists Windows tasks whose configuration is
 known: task path, action type, CLSID, expected file and expected signer. It
 deliberately holds only stable facts (no hashes or versions, which change
-with every update) and starts with the reference task only. A mismatch is
+with every update) and starts with the reference task only. It also holds the
+[trusted versioned components](#trusted-versioned-components) and
+[trusted packaged-COM tasks](#trusted-packaged-com-tasks) described above.
+None of them is a path, publisher or task-name allowlist: each names exact
+tasks and requires every piece of evidence listed there. A mismatch is
 reported as suspicious, so entries are added only after checking them on
 clean installs; the Windows CI job fails if an entry does not match the
 runner. Tasks that are not listed are treated as unknown, not as safe.
@@ -372,6 +449,19 @@ the module reports that limitation rather than claiming a healthy result.
 - Revocation is checked only against cached revocation data.
 - Manual checks from the dashboard run with your rights, not the hub's, so
   they may be less complete than the automatic check.
+- Folder permissions are read from access control lists as the checking
+  account sees them. Any SID other than SYSTEM, Administrators,
+  TrustedInstaller and service SIDs that has write rights counts as another
+  writer. Effective rights from privileges (backup, restore, take ownership)
+  are not modeled.
+- File identity relies on the version resource, which the file's publisher
+  writes; it catches renamed or mismatched files, not a file forged and
+  signed by the same publisher.
+- The Defender and SoftLanding definitions came from one Windows 11 machine's
+  alerts and Microsoft's published file details. The Windows CI job checks the
+  Defender tasks on the runner; the SoftLanding package location and the
+  Defender signer still need the hand checks in
+  [windows-checks.md](../../docs/windows-checks.md#next-release).
 - The trusted baseline is small. Most tasks are judged by their own history,
   signature and publisher, not against a known-good configuration.
 - Signatures are evidence of origin. Signed malware and abused Microsoft

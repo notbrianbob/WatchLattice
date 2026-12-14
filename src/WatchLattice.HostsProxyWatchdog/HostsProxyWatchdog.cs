@@ -171,7 +171,7 @@ public sealed class HostsProxyWatchdog : IDisposable
             {
                 baseline.Add($"{entries.Count} host name{(entries.Count == 1 ? "" : "s")} in {hosts.Path}");
             }
-            else if (HostsProxyEvaluator.CompareHosts(state.Hosts, entries, hosts.Path, _options) is { } change)
+            else if (HostsProxyEvaluator.CompareHosts(state.Hosts, entries, hosts.Path, _options, hosts) is { } change)
             {
                 ReportChange(change);
             }

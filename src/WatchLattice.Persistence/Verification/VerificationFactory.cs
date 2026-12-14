@@ -23,10 +23,13 @@ public static class VerificationFactory
         }
         var accounts = new WindowsAccountResolver(paths);
         var files = new FileInspector(new WindowsAuthenticodeInspector());
+        var services = new WindowsServiceRegistry();
+        var security = new WindowsPathSecurityInspector();
         return new PersistenceVerificationEngine(new IEntryVerifier[]
         {
-            new ScheduledTaskVerifier(new WindowsScheduledTaskSource(), new WindowsComRegistry(), accounts, files, paths, familiarPublishers),
-            new ServiceVerifier(new WindowsServiceRegistry(), files, paths, familiarPublishers),
+            new ScheduledTaskVerifier(new WindowsScheduledTaskSource(), new WindowsComRegistry(), accounts, files, paths, familiarPublishers,
+                services, security, new WindowsPackagedComRegistry()),
+            new ServiceVerifier(services, files, paths, familiarPublishers, security),
         }, accounts);
     }
 

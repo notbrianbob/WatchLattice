@@ -118,6 +118,36 @@ public sealed class ServiceVerifierTests
     }
 
     [Fact]
+    public async Task DefenderRollback_IsNotRoutine_AndIsSuspicious()
+    {
+        var before = new ServiceDefinition(0x10, 2, $@"""{Defender}\4.18.25090.3009-0\MsMpEng.exe""", null, null, null);
+        var after = before with { ImagePath = $@"""{Defender}\4.18.25080.5-0\MsMpEng.exe""" };
+        Current("WinDefend", after);
+        _files.Add($@"{Defender}\4.18.25080.5-0\MsMpEng.exe", MicrosoftCatalog);
+
+        Assert.False(ServiceAnalysis.IsRoutineUpdate(before, after, Paths));
+        Assert.True(ServiceAnalysis.IsVersionRollback(before, after, Paths));
+        var run = await VerifyAsync(Changed("WinDefend", before, after));
+
+        Assert.Equal(VerificationOutcome.Suspicious, run.Outcome);
+        Assert.Equal(CheckStatus.Fail, run.Check("logged-change").Status);
+    }
+
+    [Fact]
+    public async Task ServiceFolderWritableByOthers_FailsForAServiceThatRunsAsSystem()
+    {
+        var security = new FakePathSecurity();
+        security.Paths[@"C:\Windows\System32\wevtsvc.dll"] = new(@"C:\Windows\System32\wevtsvc.dll", PathSecurityState.WritableByOthers,
+            new[] { "Everyone: write" }, Array.Empty<string>(), Array.Empty<string>(), WriterSids: new[] { "S-1-1-0" });
+        Current("EventLog", EventLog);
+        var run = await new PersistenceVerificationEngine(new IEntryVerifier[] { new ServiceVerifier(_services, _files, Paths, _familiar, security) }, new FakeAccounts())
+            .VerifyAsync(Added("EventLog", EventLog), VerificationTrigger.Manual, CancellationToken.None);
+
+        Assert.Equal(VerificationOutcome.Suspicious, run.Outcome);
+        Assert.Contains(run.Checks, c => c.Id.EndsWith("folder", StringComparison.Ordinal) && c.Status == CheckStatus.Fail);
+    }
+
+    [Fact]
     public async Task ProgramReplaced_IsSuspicious()
     {
         var after = EventLog with { ServiceDll = @"C:\Windows\System32\evil.dll" };

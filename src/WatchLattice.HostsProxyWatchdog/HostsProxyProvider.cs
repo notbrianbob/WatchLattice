@@ -36,8 +36,13 @@ public sealed class WindowsHostsProxyProvider : IHostsProxyProvider
     private const int MaxValueLength = 4096;
 
     private readonly HostsProxyWatchdogOptions _options;
+    private readonly ITailscaleInstallProbe? _tailscale;
 
-    public WindowsHostsProxyProvider(IOptions<HostsProxyWatchdogOptions> options) => _options = options.Value;
+    public WindowsHostsProxyProvider(IOptions<HostsProxyWatchdogOptions> options, ITailscaleInstallProbe? tailscale = null)
+    {
+        _options = options.Value;
+        _tailscale = tailscale ?? (OperatingSystem.IsWindows() ? new WindowsTailscaleInstallProbe() : null);
+    }
 
     public Task<HostsProxySnapshot> ReadAsync(bool hosts, bool proxy, CancellationToken cancellationToken)
     {
@@ -90,7 +95,9 @@ public sealed class WindowsHostsProxyProvider : IHostsProxyProvider
                 return snapshot with { Error = $"The file is {stream.Length:N0} bytes, over the {_options.MaxHostsFileBytes:N0}-byte MaxHostsFileBytes limit." };
             }
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            return snapshot with { Entries = HostsFileParser.Parse(reader.ReadToEnd()) };
+            var text = reader.ReadToEnd();
+            snapshot = snapshot with { Entries = HostsFileParser.Parse(text) };
+            return _options.RecognizeTailscale ? WithTailscale(snapshot, text) : snapshot;
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -101,6 +108,24 @@ public sealed class WindowsHostsProxyProvider : IHostsProxyProvider
         {
             return snapshot with { Error = ex.Message };
         }
+    }
+
+    /// <summary>Adds Tailscale's block and, only when there is one, the evidence that Tailscale is really installed.</summary>
+    private HostsFileSnapshot WithTailscale(HostsFileSnapshot snapshot, string text)
+    {
+        var section = TailscaleHosts.Parse(text);
+        if (section is null) return snapshot;
+        TailscaleInstall install;
+        if (_tailscale is null) install = new(false, "Tailscale's install can only be checked on Windows.");
+        else
+        {
+            try { install = _tailscale.Inspect(_options.TailscalePublishers ?? Array.Empty<string>()); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException)
+            {
+                install = new(false, "Tailscale's install could not be checked: " + ex.Message);
+            }
+        }
+        return snapshot with { Tailscale = section, TailscaleInstall = install };
     }
 
     [SupportedOSPlatform("windows")]

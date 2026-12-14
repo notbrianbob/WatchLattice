@@ -53,7 +53,8 @@ The hub's `Alerts` settings:
 |---|---|---|
 | `Enabled` | `true` | Write the shared feed. Turning it off does not disable existing module logs. |
 | `FeedPath` | `null` | `%LOCALAPPDATA%\ScanAlways\alerts.json`, under the hub's account. |
-| `HistoryLimit` | `200` | Recent entries retained, clamped to 1–1000. |
+| `HistoryLimit` | `500` | Recent entries retained, clamped to 1–1000. |
+| `Archive` | on, 180 days, 128 MB | Every alert, also written to daily files. See [alert archive](#alert-archive). |
 | `DailySummary` | on, 8:00 | Once a day, an Info alert summarizing the last 24 hours. See [the daily summary](dashboard.md#the-daily-summary). |
 
 The hub checks for changes every two seconds and atomically replaces the JSON
@@ -76,6 +77,26 @@ The things it can open are an update's release page, only when it is an
 https link on github.com, the hub's own updater (see below), and its own
 elevated settings editor ([the dashboard](dashboard.md#changing-settings-needs-an-administrator)).
 It finds the hub next to its own folder, never through the feed.
+
+## Alert archive
+
+The feed keeps only the newest `HistoryLimit` alerts, and a busy day can push
+older ones out. The hub also appends every alert, as it is raised, to one
+file per day (UTC) in an `alerts-archive` folder next to the feed:
+`alerts-2026-12-14.jsonl`, one JSON alert per line. It has the feed's
+permissions. Settings, under `Alerts:Archive`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | `true` | Write the archive. |
+| `RetentionDays` | `180` | Days kept (1–3650). Older files are deleted. |
+| `MaxTotalMegabytes` | `128` | Size cap (1–4096). Past it, the oldest days are deleted; today's file is always kept. |
+
+Writing happens in the background, so a slow disk never delays a module. If
+the folder can't be written, alerts wait in memory (at most 4,096) and are
+retried; one warning is logged. Reading skips lines that are not a complete,
+valid alert, and says how many. Export the archive with
+`--export-alerts … --archive` ([exporting alerts](dashboard.md#from-the-command-line)).
 
 ## LocalSystem service with a user tray
 
@@ -102,7 +123,7 @@ Set the service's configuration to:
 "Alerts": {
   "Enabled": true,
   "FeedPath": "C:\\ProgramData\\WatchLattice\\Alerts\\alerts.json",
-  "HistoryLimit": 200
+  "HistoryLimit": 500
 }
 ```
 

@@ -92,12 +92,31 @@ public static class HostsProxyEvaluator
     /// protected host was added or changed, Warning for other additions and
     /// changes, Info when entries were only removed. Null when nothing changed.
     /// </summary>
+    /// <param name="snapshot">
+    /// The check's hosts snapshot, for Tailscale recognition: when every
+    /// addition, change and removal is explained by a verified Tailscale
+    /// MagicDNS block (see <see cref="TailscaleHosts"/>), the alert is Info and
+    /// says what was checked. A removal is explained when the host is gone from
+    /// the file and the block is still verified. One unexplained entry keeps the
+    /// usual severity, with the Tailscale entries marked.
+    /// </param>
     public static HostsProxyChange? CompareHosts(
         IReadOnlyDictionary<string, string[]> baseline,
         IReadOnlyDictionary<string, IReadOnlyList<string>> current,
         string path,
-        HostsProxyWatchdogOptions options)
+        HostsProxyWatchdogOptions options,
+        HostsFileSnapshot? snapshot = null)
     {
+        var tailscale = options.RecognizeTailscale ? snapshot?.Tailscale : null;
+        var install = snapshot?.TailscaleInstall;
+        var explained = 0;
+        var unexplained = 0;
+        string Mark(string host, string text, bool isExplained)
+        {
+            if (isExplained) explained++;
+            else unexplained++;
+            return isExplained ? text + " [Tailscale MagicDNS]" : text;
+        }
         var protectedDomains = options.EffectiveProtectedDomains();
         var added = new List<string>();
         var changed = new List<string>();
@@ -113,13 +132,14 @@ public static class HostsProxyEvaluator
             {
                 continue;
             }
+            var isTailscale = TailscaleHosts.Explains(host, addresses, tailscale, install);
             if (!baseline.TryGetValue(host, out var before))
             {
-                added.Add(Describe(host, addresses));
+                added.Add(Mark(host, Describe(host, addresses), isTailscale));
             }
             else if (!before.SequenceEqual(addresses, StringComparer.Ordinal))
             {
-                changed.Add($"{Describe(host, addresses)} (was {string.Join(", ", before)})");
+                changed.Add(Mark(host, $"{Describe(host, addresses)} (was {string.Join(", ", before)})", isTailscale));
             }
             else
             {
@@ -131,7 +151,12 @@ public static class HostsProxyEvaluator
         {
             if (!current.ContainsKey(host) && !IsIgnored(host, options))
             {
-                removed.Add($"{Excerpt(host)} (was {string.Join(", ", before)})");
+                // A MagicDNS name of the same tailnet that left the verified block, with an address in Tailscale's ranges.
+                var isTailscale = tailscale is { WellFormed: true, Tailnet: { } tailnet } && install is { Verified: true }
+                    && (HostsFileParser.IsWithin(host, tailnet) || (!host.Contains('.') && baseline.Keys.Any(k => k.StartsWith(host + ".", StringComparison.Ordinal)
+                        && HostsFileParser.IsWithin(k, tailnet))))
+                    && before.All(a => System.Net.IPAddress.TryParse(a, out var ip) && TailscaleHosts.InTailscaleRange(ip));
+                removed.Add(Mark(host, $"{Excerpt(host)} (was {string.Join(", ", before)})", isTailscale));
             }
         }
 
@@ -141,17 +166,28 @@ public static class HostsProxyEvaluator
             return null;
         }
 
+        var onlyTailscale = unexplained == 0 && explained > 0 && !touchesProtected;
         var severity = touchesProtected ? AlertSeverity.Critical
+            : onlyTailscale ? AlertSeverity.Info
             : added.Count + changed.Count > 0 ? AlertSeverity.Warning
             : AlertSeverity.Info;
+        // Unexplained entries first, so a long list never hides them in "and N more".
         var items = added.Select(a => "added " + a)
             .Concat(changed.Select(c => "changed " + c))
-            .Concat(removed.Select(r => "removed " + r));
+            .Concat(removed.Select(r => "removed " + r))
+            .OrderBy(i => i.EndsWith(" [Tailscale MagicDNS]", StringComparison.Ordinal) ? 1 : 0);
 
-        return new HostsProxyChange(HostsChanged, severity, "Hosts file changed",
-            $"The hosts file changed ({added.Count} added, {changed.Count} changed, {removed.Count} removed): " +
-            List(items, options) + ".",
-            path);
+        var message = $"The hosts file changed ({added.Count} added, {changed.Count} changed, {removed.Count} removed): " + List(items, options) + ".";
+        if (onlyTailscale)
+            message += $" Every change is in Tailscale's MagicDNS block for {tailscale!.Tailnet}: names of that tailnet mapped to Tailscale addresses, " +
+                $"nothing else in the block, and nothing outside it. {install!.Detail}";
+        else if (explained > 0)
+            message += " Entries marked [Tailscale MagicDNS] are explained by Tailscale's verified block; the others are not.";
+        else if (tailscale is not null && (!tailscale.WellFormed || install is not { Verified: true }))
+            message += " The file has a Tailscale block, but it was not recognized: " +
+                string.Join("; ", tailscale.Problems.Take(3).Append(install is { Verified: false } ? install.Detail : "").Where(t => t.Length > 0)) + ".";
+        return new HostsProxyChange(HostsChanged, severity, onlyTailscale ? "Hosts file changed: Tailscale MagicDNS entries" : "Hosts file changed",
+            message, path);
     }
 
     /// <summary>

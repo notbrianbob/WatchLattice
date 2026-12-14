@@ -5,16 +5,25 @@ public enum AlertReviewState { New, Acknowledged, Dismissed }
 
 /// <summary>
 /// Repeats of one alert: the same module, code and resource (or title, when
-/// an alert names no resource). Display-only; every occurrence stays in the
-/// feed and the Event Log.
+/// an alert names no resource); or the alerts of one correlated event (the
+/// same <see cref="ProtectionAlert.Correlation"/>), such as every service and
+/// task one product update moved. Display-only; every occurrence stays in the
+/// feed, the archive and the Event Log.
 /// </summary>
 public sealed record AlertGroup(string Key, IReadOnlyList<ProtectionAlert> Alerts, AlertReviewState State)
 {
-    /// <summary>The newest occurrence, which the group's row shows.</summary>
+    /// <summary>
+    /// The alert the group's row shows: for repeats the newest; for a
+    /// correlated event the most severe, newest first, so a passing check never
+    /// hides a failing one.
+    /// </summary>
     public ProtectionAlert Latest => Alerts[0];
     public int Count => Alerts.Count;
-    public DateTimeOffset FirstSeen => Alerts[^1].At;
-    public DateTimeOffset LastSeen => Alerts[0].At;
+    public DateTimeOffset FirstSeen => Alerts.Min(a => a.At);
+    public DateTimeOffset LastSeen => Alerts.Max(a => a.At);
+
+    /// <summary>The correlated event this group shows, or null for plain repeats.</summary>
+    public string? Correlation => Alerts[0].Correlation is { } key && Alerts.All(a => a.Correlation == key) && Key.StartsWith(AlertGrouping.CorrelationPrefix, StringComparison.Ordinal) ? key : null;
     public AlertSeverity Severity => Alerts.Max(a => a.Severity);
     /// <summary>Occurrences the user has not acknowledged or dismissed yet.</summary>
     public int NewCount { get; init; }
@@ -22,8 +31,12 @@ public sealed record AlertGroup(string Key, IReadOnlyList<ProtectionAlert> Alert
 
 public static class AlertGrouping
 {
-    public static string KeyFor(ProtectionAlert alert) =>
-        string.Join('\u001f', alert.Module, alert.Code, alert.Resource ?? "title:" + alert.Title);
+    public const string CorrelationPrefix = "correlation\u001f";
+
+    /// <summary>Correlated alerts share their event's key; others group with their own repeats.</summary>
+    public static string KeyFor(ProtectionAlert alert) => alert.Correlation is { Length: > 0 } correlation
+        ? CorrelationPrefix + correlation
+        : string.Join('\u001f', alert.Module, alert.Code, alert.Resource ?? "title:" + alert.Title);
 
     /// <summary>
     /// Groups repeats, newest group first. With <paramref name="group"/> false
@@ -34,7 +47,9 @@ public static class AlertGrouping
     {
         var newestFirst = alerts.OrderByDescending(a => a.At).ThenByDescending(a => a.Id).ToArray();
         IEnumerable<(string Key, ProtectionAlert[] Alerts)> rows = group
-            ? newestFirst.GroupBy(KeyFor, StringComparer.Ordinal).Select(g => (g.Key, g.ToArray()))
+            ? newestFirst.GroupBy(KeyFor, StringComparer.Ordinal).Select(g => (g.Key, g.Key.StartsWith(CorrelationPrefix, StringComparison.Ordinal)
+                ? g.OrderByDescending(a => a.Severity).ThenByDescending(a => a.At).ThenByDescending(a => a.Id).ToArray()
+                : g.ToArray()))
             : newestFirst.Select(a => (KeyFor(a), new[] { a }));
         return rows.Select(r =>
         {

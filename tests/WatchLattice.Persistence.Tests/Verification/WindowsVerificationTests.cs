@@ -231,4 +231,63 @@ public sealed class WindowsVerificationTests
         foreach (var entry in source.Entries) _output.WriteLine($"{entry.Id}: {entry.Command}");
         Assert.All(source.Entries, e => Assert.Matches("^(Filter|Consumer|Binding)/", e.Id));
     }
+
+    [Fact]
+    public void PathSecurity_SystemFilesAreProtected_AndATempFileIsNot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var inspector = new WindowsPathSecurityInspector();
+        var system = inspector.Inspect(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "kernel32.dll"));
+        _output.WriteLine($"{system.State}: {string.Join("; ", system.Writers)} {system.Problem}");
+        Assert.Equal(PathSecurityState.Protected, system.State);
+        Assert.Empty(system.ReparsePoints);
+
+        var temp = Path.GetTempFileName();
+        try
+        {
+            var user = inspector.Inspect(temp);
+            _output.WriteLine($"{user.State}: {string.Join("; ", user.Writers)} {user.Problem}");
+            Assert.NotEqual(PathSecurityState.Protected, user.State);
+        }
+        finally { File.Delete(temp); }
+    }
+
+    [Fact]
+    public void PackagedCom_ReadsWithoutThrowing_AndOnlyReturnsWellFormedPackages()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var registry = new WindowsPackagedComRegistry();
+        foreach (var clsid in TrustedBaseline.PackagedComTasks.SelectMany(t => t.ClassIds))
+        {
+            var found = registry.Read(clsid);
+            foreach (var package in found)
+            {
+                _output.WriteLine($"{clsid}: {package.PackageFullName} server={package.Server} install={package.InstallLocation} error={package.Error}");
+                Assert.Equal(5, package.PackageFullName.Split('_').Length);
+            }
+            if (found.Count == 0) _output.WriteLine($"{clsid}: not registered on this machine");
+        }
+        Assert.Empty(registry.Read("{00000000-0000-0000-0000-00000000DEAD}"));
+    }
+
+    /// <summary>The Defender tasks on this machine, verified as if just added: whatever they run, nothing may fail.</summary>
+    [Fact]
+    public async Task DefenderTasks_OnThisMachine_HaveNoFailingChecks()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var engine = VerificationFactory.CreateEngine();
+        var tasks = new WindowsScheduledTaskSource();
+        foreach (var versioned in TrustedBaseline.VersionedTasks)
+        {
+            if (tasks.Read(versioned.TaskPath).Status == TaskReadStatus.NotFound)
+            {
+                _output.WriteLine($"{versioned.TaskPath}: not on this machine");
+                continue;
+            }
+            var observation = new PersistenceObservation(TaskScenarios.Source, versioned.TaskPath, PersistenceChangeKind.Added, null, null, DateTimeOffset.UtcNow);
+            var run = await engine.VerifyAsync(observation, VerificationTrigger.Manual, default);
+            _output.WriteLine(versioned.TaskPath + "\n" + run.Describe());
+            Assert.DoesNotContain(run.Checks, c => c.Status == CheckStatus.Fail);
+        }
+    }
 }

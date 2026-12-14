@@ -97,6 +97,16 @@ public sealed partial class VerificationFindings
         lock (_gate) return Merge(id.Value);
     }
 
+    /// <summary>The record stored for an alert ID (any entry alert, removals included), with every run; null when there is none.</summary>
+    public VerificationRecord? ForId(Guid alertId)
+    {
+        lock (_gate) return Merge(alertId);
+    }
+
+    /// <summary>The record for any persistence alert: its own, or the one a VERIFY_* alert names.</summary>
+    public VerificationRecord? ForAnyAlert(ProtectionAlert alert) =>
+        alert.Module != PersistenceVerificationCoordinator.Module ? null : LinkedAlertId(alert) is { } id ? ForId(id) : ForId(alert.Id);
+
     private VerificationRecord? Merge(Guid id)
     {
         var hub = _hub.FirstOrDefault(r => r.AlertId == id);
@@ -163,6 +173,7 @@ public sealed partial class VerificationFindings
         }
         Line($"CURRENT STATE (verified {run.CompletedAt.ToLocalTime():F}, {run.Trigger.ToString().ToLowerInvariant()}, as {run.CheckedAs})");
         Line($"  {OutcomeText(run.Outcome)}. {run.Summary}");
+        if (run.Component is not null) Line($"  Recognized update: {run.Component}");
         Line();
         Line("Checks:");
         foreach (var check in run.Checks) Line($"  [{check.Status}] {check.Title}: {check.Detail}");
@@ -178,6 +189,7 @@ public sealed partial class VerificationFindings
             Line($"Action {action.Index + 1}: {action.Summary}");
             if (action.ClassId is not null) Line($"  CLSID: {action.ClassId}");
             if (action.RegistrationLocation is not null) Line($"  Registered at: {action.RegistrationLocation}");
+            if (action.Package is not null) Line($"  Package: {action.Package}");
             if (action.RegisteredServer is not null) Line($"  Registered target: {action.RegisteredServer}");
             if (action.ResolvedPath is not null) Line($"  Resolved path: {action.ResolvedPath}");
             if (action.File is { } file)
@@ -196,6 +208,12 @@ public sealed partial class VerificationFindings
                     if (signature.Issuer is not null) Line($"  Issuer: {signature.Issuer}");
                     if (signature.Thumbprint is not null) Line($"  Thumbprint: {signature.Thumbprint}");
                 }
+            }
+            if (action.Security is { } security)
+            {
+                Line($"  Folder permissions: {security.State}{(security.Problem is null ? "" : " (" + security.Problem + ")")}");
+                foreach (var writer in security.Writers) Line($"    Can change it: {writer}");
+                foreach (var link in security.ReparsePoints) Line($"    Link on the path: {link}");
             }
             foreach (var note in action.Notes ?? Array.Empty<string>()) Line($"  Note: {note}");
         }

@@ -51,6 +51,31 @@ A user who signs out is not a change: their last settings are kept and
 compared again when they sign back in. A user seen for the first time is
 recorded quietly (logged, not alerted).
 
+### Tailscale MagicDNS
+
+Tailscale writes its devices' names into the hosts file, between
+`# TailscaleHostsSectionStart` and `# TailscaleHostsSectionEnd`, and rewrites
+that block when a device joins or leaves. Those changes are graded **Info**
+(titled *Hosts file changed: Tailscale MagicDNS entries*) only when every
+one of these holds:
+
+- The file has exactly one start and one end marker, in that order.
+- Every entry in the block maps `name.<tailnet>.ts.net` (one tailnet), or a
+  short name together with its own full name on the same line, to an address
+  in Tailscale's ranges (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`).
+- The changed name's entries in the whole file are exactly its entries in the
+  block (nothing else maps it).
+- Tailscale's service runs `%ProgramFiles%\Tailscale\tailscaled.exe`, which has
+  a valid signature from a `TailscalePublishers` signer, and only SYSTEM,
+  Administrators, TrustedInstaller or service accounts can change it or its
+  folders, none of them a link.
+- No protected domain is involved, and nothing outside the block changed.
+
+Otherwise the alert keeps its usual severity; entries the block explains are
+marked *[Tailscale MagicDNS]* and listed after the others, and when the block
+was not recognized the alert says why. Neither an address range nor a
+`ts.net` name is trusted on its own.
+
 ### Protected domains
 
 Each covers its subdomains: `windowsupdate.com`, `update.microsoft.com`,
@@ -89,6 +114,8 @@ signal that also covers proxies and changes Defender considers harmless.
 | `IncludeBuiltInProtectedDomains` | `true` | Use the protected domain list above. |
 | `ProtectedDomains` | `[]` | More domains (each covering its subdomains) whose hosts entries are critical. |
 | `IgnoredHosts` | `[]` | Host names (wildcards `*` and `?`) whose hosts entries never alert, for entries you added on purpose. |
+| `RecognizeTailscale` | `true` | Grade changes inside Tailscale's verified MagicDNS block as Info (see [Tailscale MagicDNS](#tailscale-magicdns)). |
+| `TailscalePublishers` | `["Tailscale Inc."]` | Certificate common names or organizations accepted for `tailscaled.exe`. |
 | `MaxChangesPerAlert` | `20` | Changes listed in one alert; the rest are counted. Keeps a 100,000-line ad-block list from producing a giant alert. |
 | `MaxHostsFileBytes` | `16777216` | A larger hosts file is reported as unreadable instead of read. |
 | `HostsFilePath` | `null` | Watch this file instead of the one Windows uses (for testing). |

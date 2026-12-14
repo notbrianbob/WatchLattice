@@ -271,6 +271,36 @@ public static class TaskComparison
     }
 
     /// <summary>
+    /// The version-folder moves in a logged change, when the change is nothing
+    /// but programs moving to another version folder (see
+    /// <see cref="VersionedPaths.Analyze"/>) plus, at most, trigger timing.
+    /// Null for any other change: a different program name, changed
+    /// arguments, working folder, account, privileges, enabled state or
+    /// triggers, an added or removed action, or a definition that cannot be
+    /// read. Direction is not judged here; a move to an older folder is returned
+    /// so the caller can report it.
+    /// </summary>
+    public static IReadOnlyList<VersionedMove>? VersionedUpdate(string? before, string? after, SystemPaths paths)
+    {
+        if (before is null || after is null) return null;
+        IReadOnlyList<FieldChange> changes;
+        try { changes = CompareLogged(before, after); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return null; }
+        var moves = new List<VersionedMove>();
+        foreach (var change in changes)
+        {
+            if (IsTimingChange(change)) continue;
+            if (change.Area != ChangeArea.Action || !ExecuteField.IsMatch(change.Field)) return null;
+            if (VersionedPaths.Analyze(change.Before, change.After, paths) is not { } move) return null;
+            moves.Add(move);
+        }
+        return moves.Count == 0 ? null : moves;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ExecuteField =
+        new(@"\AActions(\[\d+\])?\.Execute\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    /// <summary>
     /// A principal change that gives the task more power: highest privileges,
     /// or running as SYSTEM or the Administrators group, when it did not before.
     /// </summary>

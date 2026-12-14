@@ -3,7 +3,7 @@ using Microsoft.Extensions.Options;
 namespace WatchLattice.Common.Alerts;
 
 /// <summary>Thread-safe, bounded alert history. Publishers never wait on disk or UI callbacks.</summary>
-public sealed class AlertHub : IAlertPublisher, IUpdateStatusPublisher
+public sealed class AlertHub : ICorrelatedAlertPublisher, IUpdateStatusPublisher
 {
     private readonly object _gate = new();
     private readonly List<ProtectionAlert> _history = new();
@@ -20,16 +20,20 @@ public sealed class AlertHub : IAlertPublisher, IUpdateStatusPublisher
         _sinks = sinks?.ToArray() ?? Array.Empty<IAlertSink>();
     }
 
-    public void Publish(string module, string code, AlertSeverity severity, string title, string message, string? resource = null)
+    public void Publish(string module, string code, AlertSeverity severity, string title, string message, string? resource = null) =>
+        Publish(module, code, severity, title, message, resource, null);
+
+    public void Publish(string module, string code, AlertSeverity severity, string title, string message, string? resource, string? correlation)
     {
         var alert = new ProtectionAlert(Guid.NewGuid(), DateTimeOffset.UtcNow, Clip(module, 100), Clip(code, 100),
-            severity, Clip(title, 160), Clip(message, 2048), resource is null ? null : Clip(resource, 512));
+            severity, Clip(title, 160), Clip(message, 2048), resource is null ? null : Clip(resource, 512),
+            string.IsNullOrWhiteSpace(correlation) ? null : Clip(correlation, 512));
         lock (_gate)
         {
             // Collapse repeated identical events in a short burst, without suppressing recovery or changed details.
             if (_history.Any(a => alert.At >= a.At && alert.At - a.At < TimeSpan.FromSeconds(5) && a.Module == alert.Module
                 && a.Code == alert.Code && a.Severity == alert.Severity && a.Message == alert.Message
-                && a.Resource == alert.Resource)) return;
+                && a.Resource == alert.Resource && a.Correlation == alert.Correlation)) return;
             _history.Add(alert);
             Trim();
             _revision++;

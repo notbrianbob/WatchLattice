@@ -268,8 +268,11 @@ public sealed class EventLogAlertTests
         services.AddWatchLatticeHub(configuration, ModuleCatalog.Discover(Array.Empty<System.Reflection.Assembly>()));
         using var provider = services.BuildServiceProvider();
 
-        var sink = Assert.Single(provider.GetServices<IAlertSink>());
+        var sinks = provider.GetServices<IAlertSink>().ToArray();
+        Assert.Equal(2, sinks.Length);
+        var sink = Assert.Single(sinks, s => s is EventLogAlertService);
         Assert.Same(provider.GetRequiredService<EventLogAlertService>(), sink);
+        Assert.Same(provider.GetRequiredService<AlertArchiveService>(), Assert.Single(sinks, s => s is AlertArchiveService));
         Assert.Contains(provider.GetServices<IHostedService>(), s => ReferenceEquals(s, sink));
         provider.GetRequiredService<IAlertPublisher>().Publish("Hub", "TEST", AlertSeverity.Info, "t", "m");
         Assert.True(provider.GetRequiredService<IOptions<EventLogAlertOptions>>().Value.Enabled);

@@ -44,9 +44,11 @@ public sealed record FileEvidence(string Path, bool Exists, long? Length = null,
     DateTimeOffset? LastWriteUtc = null, bool IsReparsePoint = false, SignatureEvidence? Signature = null, string? Error = null);
 
 /// <summary>What one task action points at, after resolving COM registrations and paths.</summary>
+/// <param name="Security">Who can change the target file and its folders, and any links on the way, when that was checked.</param>
+/// <param name="Package">The package that serves a Packaged COM handler, e.g. MicrosoftWindows.Client.CBS_…_cw5n1h2txyewy.</param>
 public sealed record ActionEvidence(int Index, string Kind, string Summary, string? ClassId = null,
     string? RegistrationLocation = null, string? RegisteredServer = null, string? ResolvedPath = null,
-    FileEvidence? File = null, IReadOnlyList<string>? Notes = null);
+    FileEvidence? File = null, IReadOnlyList<string>? Notes = null, PathSecurityEvidence? Security = null, string? Package = null);
 
 /// <summary>
 /// The evidence the auditor logged when it detected the change: the entry's
@@ -62,11 +64,12 @@ public sealed record PersistenceObservation(string SourceId, string EntryId,
 }
 
 /// <summary>One verification pass over the entry's current state.</summary>
+/// <param name="Component">For an update of a known versioned component, what was recognized, e.g. "Microsoft Defender platform 4.18.26100.4-0 → 4.18.26110.10-0".</param>
 public sealed record VerificationRun(Guid Id, VerificationTrigger Trigger, string CheckedAs, DateTimeOffset StartedAt,
     DateTimeOffset CompletedAt, string Mechanism, VerificationOutcome Outcome, string Summary,
     IReadOnlyList<VerificationCheck> Checks, IReadOnlyList<FieldChange> LoggedChanges,
     IReadOnlyList<FieldChange> ChangesSinceAlert, IReadOnlyList<ActionEvidence> Actions,
-    string? CurrentDefinition, IReadOnlyList<string> Errors);
+    string? CurrentDefinition, IReadOnlyList<string> Errors, string? Component = null);
 
 /// <summary>
 /// Verification findings kept alongside the alert they belong to.
