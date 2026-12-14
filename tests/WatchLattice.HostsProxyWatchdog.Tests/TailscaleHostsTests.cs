@@ -64,7 +64,8 @@ public sealed class TailscaleHostsTests
     [Fact]
     public void ADeviceLeavingTheTailnet_IsInfo()
     {
-        var after = Base + Block.Replace("100.103.104.119 laptop-b laptop-b.tail760411.ts.net\n", "", StringComparison.Ordinal);
+        // Line by line, so the test holds whether the file was checked out with LF or CRLF.
+        var after = Base + string.Join("\n", Block.Split('\n').Where(l => !l.Contains("laptop-b", StringComparison.Ordinal)));
 
         var change = Compare(Base + Block, after)!;
 
